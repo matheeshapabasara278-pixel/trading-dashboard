@@ -447,27 +447,64 @@ const { EdgeLab, TagPicker, ChecklistGate, RevengeBanner, revengeInfo, tradesToC
         };
     }
     function FanChart({ band, isDark }) {
-        const w = 640, h = 190, pL = 52, pR = 8, pT = 10, pB = 10;
-        const n = band.p50.length;
-        const all = [...band.p5, ...band.p95, 0];
-        const min = Math.min(...all), max = Math.max(...all), span = max - min || 1;
-        const x = (i) => pL + (i / (n - 1)) * (w - pL - pR), y = (v) => pT + (1 - (v - min) / span) * (h - pT - pB);
-        const poly = (hi, lo) => `${hi.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(' ')} ${lo.map((v, i) => [x(i), y(v)]).reverse().map(([a, b]) => `${a.toFixed(1)},${b.toFixed(1)}`).join(' ')}`;
-        const line = (arr) => arr.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
-        const txt = isDark ? '#94A3B8' : '#64748B';
-        const cmp = (v) => `${v < 0 ? '-' : ''}$${Math.abs(v) >= 1000 ? `${(Math.abs(v) / 1000).toFixed(1)}k` : Math.round(Math.abs(v))}`;
+        const w = 760, h = 270;
+        const pL = 76, pR = 18, pT = 18, pB = 42;
+        const n = Math.max(2, band.p50.length);
+        const raw = [...band.p5, ...band.p95, 0];
+        let min = Math.min(...raw), max = Math.max(...raw);
+        if (max - min < 1) { min -= 1; max += 1; }
+        const pad = (max - min) * 0.08;
+        min -= pad; max += pad;
+        const plotW = w - pL - pR, plotH = h - pT - pB;
+        const x = (i) => pL + (i / (n - 1)) * plotW;
+        const y = (v) => pT + (1 - (v - min) / (max - min)) * plotH;
+        const path = (arr) => arr.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
+        const area = (upper, lower) => `${upper.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(' ')} ${lower.map((v, i) => [x(i), y(v)]).reverse().map(([a, b]) => `${a.toFixed(1)},${b.toFixed(1)}`).join(' ')}`;
+        const grid = isDark ? 'rgba(148,163,184,0.14)' : 'rgba(71,85,105,0.14)';
+        const axis = isDark ? '#94A3B8' : '#64748B';
+        const baseline = isDark ? 'rgba(226,232,240,0.70)' : 'rgba(51,65,85,0.72)';
+        const moneyAxis = (v) => {
+            const abs = Math.abs(v);
+            const body = abs >= 1000 ? `${(abs / 1000).toFixed(1)}k` : Math.round(abs).toString();
+            return `${v < 0 ? '-' : v > 0 ? '+' : ''}$${body}`;
+        };
+        const yTicks = Array.from({ length: 5 }, (_, i) => min + (max - min) * (i / 4));
+        const xTicks = [0, 0.25, 0.5, 0.75, 1].map((ratio) => ({ index: Math.round((n - 1) * ratio), label: String(Math.round((n - 1) * ratio)) }));
+        const zeroY = y(0);
+        const zeroInRange = zeroY >= pT && zeroY <= pT + plotH;
+        const last = { x: x(n - 1), y: y(band.p50[n - 1]) };
         return (
-            <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-auto" role="img" aria-label="Monte Carlo equity paths">
-                <line x1={pL} x2={w - pR} y1={y(0)} y2={y(0)} stroke={isDark ? 'rgba(255,255,255,0.2)' : 'rgba(15,23,42,0.25)'} strokeDasharray="4 4" />
-                <polygon points={poly(band.p95, band.p5)} fill="#8B5CF6" opacity="0.14" />
-                <polygon points={poly(band.p75, band.p25)} fill="#8B5CF6" opacity="0.25" />
-                <polyline points={line(band.p50)} fill="none" stroke="#A78BFA" strokeWidth="2" />
-                <text x={pL - 6} y={y(max) + 4} textAnchor="end" fontSize="11" fill={txt}>{cmp(max)}</text>
-                <text x={pL - 6} y={y(0) + 4} textAnchor="end" fontSize="11" fill={txt}>$0</text>
-                {min < 0 && <text x={pL - 6} y={y(min) + 4} textAnchor="end" fontSize="11" fill={txt}>{cmp(min)}</text>}
-            </svg>
+            <div className="space-y-3">
+                <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-auto" role="img" aria-label="Monte Carlo simulation: median projected profit line, break-even reference line and 90 percent and 50 percent outcome ranges">
+                    {yTicks.map((v, i) => (
+                        <g key={`y-${i}`}>
+                            <line x1={pL} x2={w - pR} y1={y(v)} y2={y(v)} stroke={grid} strokeWidth="1" />
+                            <text x={pL - 10} y={y(v) + 4} textAnchor="end" fontSize="11" fill={axis}>{moneyAxis(v)}</text>
+                        </g>
+                    ))}
+                    <polygon points={area(band.p95, band.p5)} fill="#8B5CF6" opacity="0.12" />
+                    <polygon points={area(band.p75, band.p25)} fill="#8B5CF6" opacity="0.25" />
+                    {zeroInRange && <line x1={pL} x2={w - pR} y1={zeroY} y2={zeroY} stroke={baseline} strokeWidth="1.6" strokeDasharray="6 5" />}
+                    <polyline points={path(band.p50)} fill="none" stroke="#A78BFA" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+                    <circle cx={last.x} cy={last.y} r="4.5" fill="#A78BFA" stroke={isDark ? '#0E1426' : '#FFFFFF'} strokeWidth="2" />
+                    {xTicks.map((tick, i) => (
+                        <g key={`x-${i}`}>
+                            <line x1={x(tick.index)} x2={x(tick.index)} y1={pT + plotH} y2={pT + plotH + 4} stroke={axis} />
+                            <text x={x(tick.index)} y={h - 16} textAnchor="middle" fontSize="11" fill={axis}>{tick.label}</text>
+                        </g>
+                    ))}
+                    <text x={pL + plotW / 2} y={h - 2} textAnchor="middle" fontSize="10" fill={axis}>Trades simulated ahead</text>
+                </svg>
+                <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-[11px] text-slate-400">
+                    <span className="inline-flex items-center gap-2"><i className="h-0.5 w-6 rounded-full bg-violet-400" />Median path (P50)</span>
+                    <span className="inline-flex items-center gap-2"><i className="w-6 border-t-2 border-dashed border-slate-400" />Break-even ($0)</span>
+                    <span className="inline-flex items-center gap-2"><i className="h-3 w-5 rounded-sm bg-violet-500/15 ring-1 ring-violet-400/30" />90% range (P5–P95)</span>
+                    <span className="inline-flex items-center gap-2"><i className="h-3 w-5 rounded-sm bg-violet-500/30" />50% range (P25–P75)</span>
+                </div>
+            </div>
         );
     }
+
     function MonteCarlo({ trades, risk, isDark }) {
         const [steps, setSteps] = useState(100);
         const [seed, setSeed] = useState(1);
@@ -479,7 +516,7 @@ const { EdgeLab, TagPicker, ChecklistGate, RevengeBanner, revengeInfo, tradesToC
                 {!res ? <Empty>Needs at least 10 trades in this period. You have {pnls.length}.</Empty> : (
                     <>
                         <FanChart band={res.band} isDark={isDark} />
-                        <p className="text-[11px] text-slate-500">Line = median path. Dark band = middle 50% of outcomes, light band = middle 90%.</p>
+                        <p className="text-[11px] text-slate-500">The solid line shows the median simulated outcome. The dashed line marks break-even; shaded bands show the likely outcome ranges across 1,000 simulations.</p>
                         <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
                             <Tile isDark={isDark} label="Median result" value={moneyS(res.finalP50)} tone={res.finalP50 >= 0 ? 'good' : 'bad'} sub={`after ${Math.max(10, Math.min(300, steps))} trades`} />
                             <Tile isDark={isDark} label="Bad luck case (5%)" value={moneyS(res.finalP5)} tone={res.finalP5 >= 0 ? 'good' : 'bad'} sub={`Good luck case ${moneyS(res.finalP95)}`} />
@@ -1861,7 +1898,8 @@ const ICONS = {
     trash: 'M3 6h18M8 6V4h8v2m-9 0l1 14h8l1-14M10 11v6M14 11v6',
     left: 'M15 18l-6-6 6-6', right: 'M9 18l6-6-6-6', x: 'M18 6L6 18M6 6l12 12', check: 'M20 6L9 17l-5-5',
     alert: 'M12 9v4m0 4h.01M10.3 3.9L1.8 18a2 2 0 001.7 3h17a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z',
-    search: 'M21 21l-4.3-4.3M11 18a7 7 0 100-14 7 7 0 000 14z'
+    search: 'M21 21l-4.3-4.3M11 18a7 7 0 100-14 7 7 0 000 14z',
+    grid: 'M3 3h7v7H3zM14 3h7v7h-7zM14 14h7v7h-7zM3 14h7v7H3z'
 };
 const Ico = ({ n, className = 'w-4 h-4' }) => (
     <svg className={`${className} inline-block shrink-0 align-[-2px]`} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d={ICONS[n]} /></svg>
@@ -1946,6 +1984,16 @@ function computeAccount(acc, allTrades) {
     };
 }
 
+// A saved Active account must never be shown as Active after its tracked risk limits are breached.
+// The app also persists this status to MongoDB, so it remains breached after the daily counters reset.
+const effectiveAccountStatus = (account, metrics) => {
+    const saved = String((account && account.status) || 'Active').trim();
+    const normalized = saved.toLowerCase();
+    if (normalized === 'breached') return 'Breached';
+    if (normalized === 'active' && metrics && metrics.health === 'breach') return 'Breached';
+    return saved || 'Active';
+};
+
 function AccountGuard({ account, trades }) {
     if (!account) return null;
     const m = computeAccount(account, trades);
@@ -1972,6 +2020,42 @@ const ACC_FIELDS_LIVE = [
 const ACC_EMPTY = { name: '', firm: '', type: 'Challenge', phase: 'Phase 1', status: 'Active', startBalance: '', startDate: todayKey(), endDate: '', dailyLossPct: 5, maxDDPct: 10, ddType: 'static', targetPct: 10, minDays: 0, consistencyPct: 0, profitSplit: 80, fee: 0, payouts: [] };
 // A LIVE account = your own money at a broker (no challenge, no firm rules). Limits below are your own optional rules (0 = off)
 const ACC_LIVE = { type: 'Live', phase: 'Live', status: 'Active', dailyLossPct: 0, maxDDPct: 0, ddType: 'static', targetPct: 0, minDays: 0, consistencyPct: 0, profitSplit: 100, fee: 0 };
+
+// Every account receives its own colour. Existing unique colours are kept; duplicate or
+// missing colours are replaced on load, and newly-created accounts get the next unused colour.
+const ACCOUNT_COLOR_PALETTE = ['#6366F1', '#10B981', '#F59E0B', '#EC4899', '#06B6D4', '#8B5CF6'];
+const hslToHex = (h, s = 74, l = 58) => {
+    const sat = s / 100, light = l / 100;
+    const k = n => (n + h / 30) % 12;
+    const a = sat * Math.min(light, 1 - light);
+    const f = n => light - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)));
+    return '#' + [f(0), f(8), f(4)].map(v => Math.round(v * 255).toString(16).padStart(2, '0')).join('').toUpperCase();
+};
+const getUniqueAccountColor = (existingAccounts = []) => {
+    const used = new Set(existingAccounts.map(a => String(a && a.color || '').trim().toUpperCase()).filter(Boolean));
+    for (const color of ACCOUNT_COLOR_PALETTE) if (!used.has(color.toUpperCase())) return color;
+    // Golden-angle hue spacing keeps later accounts visually distinct after the base palette is used.
+    for (let i = 0; i < 3600; i++) {
+        const color = hslToHex((i * 137.50776405) % 360);
+        if (!used.has(color)) return color;
+    }
+    throw new Error('No unique account colour is available.');
+};
+const ensureUniqueAccountColors = (items = []) => {
+    const used = new Set(items.map(a => String(a && a.color || '').trim().toUpperCase()).filter(Boolean));
+    const seen = new Set();
+    return items.map(account => {
+        const existing = String(account && account.color || '').trim().toUpperCase();
+        if (existing && !seen.has(existing)) {
+            seen.add(existing);
+            return account;
+        }
+        const color = getUniqueAccountColor([...used].map(value => ({ color: value })));
+        used.add(color.toUpperCase());
+        seen.add(color.toUpperCase());
+        return { ...account, color };
+    });
+};
 const isLiveAcc = (a) => !!a && a.type === 'Live';
 const accInput = 'w-full px-3 py-2 rounded-xl border text-sm bg-[#141B30] border-[#232C45] text-slate-200';
 
@@ -1999,11 +2083,514 @@ const SectionHead = ({ title, sub, right }) => (
     </div>
 );
 
-function AccountsPanel({ accounts, onSave, onDelete, onSelect, activeId, trades, isLive }) {
+function AccountsPortfolioOverview({ accounts, tradesByAccount, activeId, onOpenAccount, title = 'Portfolio overview', description = 'A single view of every funded and live account, powered by your saved journal trades.', actionLabel = 'Open dashboard' }) {
+    const [filter, setFilter] = useState('all');
+    const [query, setQuery] = useState('');
+
+    const summaries = useMemo(() => accounts.map(account => {
+        const list = tradesByAccount[account.id] || [];
+        const metrics = computeAccount(account, list);
+        const wins = list.filter(t => t.result === 'Win').length;
+        const losses = list.length - wins;
+        const winRate = list.length ? (wins / list.length) * 100 : 0;
+        const returnPct = metrics.B0 > 0 ? (metrics.profit / metrics.B0) * 100 : 0;
+        const noLimits = metrics.dailyLimit <= 0 && metrics.dd <= 0;
+        return {
+            account, list, metrics, wins, losses, winRate, returnPct, noLimits,
+            health: noLimits ? { label: 'No limits', color: '#94A3B8' } : HEALTH[metrics.health]
+        };
+    }), [accounts, tradesByAccount]);
+
+    const totals = useMemo(() => {
+        const totalStarting = summaries.reduce((sum, item) => sum + item.metrics.B0, 0);
+        const totalBalance = summaries.reduce((sum, item) => sum + item.metrics.bal, 0);
+        const totalPnl = summaries.reduce((sum, item) => sum + item.metrics.profit, 0);
+        const totalTrades = summaries.reduce((sum, item) => sum + item.list.length, 0);
+        const totalWins = summaries.reduce((sum, item) => sum + item.wins, 0);
+        const statusOf = (item) => effectiveAccountStatus(item.account, item.metrics).toLowerCase();
+        const alerts = summaries.filter(item => statusOf(item) === 'breached' || (!item.noLimits && item.metrics.health !== 'safe')).length;
+        return {
+            totalStarting, totalBalance, totalPnl, totalTrades, totalWins,
+            winRate: totalTrades ? (totalWins / totalTrades) * 100 : 0,
+            alerts,
+            funded: summaries.filter(item => !isLiveAcc(item.account)).length,
+            live: summaries.filter(item => isLiveAcc(item.account)).length,
+            active: summaries.filter(item => statusOf(item) === 'active').length,
+            breached: summaries.filter(item => statusOf(item) === 'breached').length
+        };
+    }, [summaries]);
+
+    const filterOptions = [
+        { id: 'all', label: 'All accounts', count: summaries.length },
+        { id: 'funded', label: 'Funded', count: totals.funded },
+        { id: 'live', label: 'Live', count: totals.live },
+        { id: 'attention', label: 'Needs attention', count: totals.alerts }
+    ];
+    const visible = summaries.filter(item => {
+        const a = item.account;
+        const term = query.trim().toLowerCase();
+        const matchesQuery = !term || `${a.name || ''} ${a.firm || ''} ${a.type || ''} ${a.phase || ''}`.toLowerCase().includes(term);
+        const matchesFilter = filter === 'all'
+            || (filter === 'funded' && !isLiveAcc(a))
+            || (filter === 'live' && isLiveAcc(a))
+            || (filter === 'attention' && (effectiveAccountStatus(a, item.metrics).toLowerCase() === 'breached' || (!item.noLimits && item.metrics.health !== 'safe')));
+        return matchesQuery && matchesFilter;
+    });
+
+    const tile = (label, value, sub, valueClass = 'text-white') => (
+        <div className="acc-kpi min-w-0 rounded-2xl border border-[#293451] bg-gradient-to-br from-[#151E35] to-[#0E1426] p-4 sm:p-5">
+            <div className="text-[10px] font-extrabold uppercase tracking-widest text-slate-500">{label}</div>
+            <div className={`mt-2 truncate text-xl sm:text-2xl font-black tracking-tight ${valueClass}`}>{value}</div>
+            <div className="mt-1 text-[11px] text-slate-500">{sub}</div>
+        </div>
+    );
+
+    return (
+        <section className="accounts-portfolio space-y-5">
+            <style>{`
+                @keyframes accRiseIn { from { opacity: 0; transform: translateY(18px) scale(.985); } to { opacity: 1; transform: translateY(0) scale(1); } }
+                @keyframes accGlow { 0%,100% { opacity:.35; transform:scale(1); } 50% { opacity:.7; transform:scale(1.08); } }
+                @keyframes accShimmer { 0% { transform:translateX(-130%); } 100% { transform:translateX(130%); } }
+                .accounts-portfolio .acc-enter { animation: accRiseIn .65s cubic-bezier(.2,.75,.25,1) both; }
+                .accounts-portfolio .acc-kpi { position:relative; overflow:hidden; transition:transform .28s ease,border-color .28s ease,box-shadow .28s ease; }
+                .accounts-portfolio .acc-kpi:hover { transform:translateY(-4px); border-color:rgba(129,140,248,.48); box-shadow:0 16px 40px rgba(2,6,23,.28); }
+                .accounts-portfolio .acc-kpi:after { content:""; position:absolute; inset:0 auto 0 0; width:2px; background:linear-gradient(180deg,#818cf8,#22d3ee,transparent); opacity:.85; }
+                .accounts-portfolio .acc-card { transition:transform .32s cubic-bezier(.2,.75,.25,1),border-color .32s ease,box-shadow .32s ease; }
+                .accounts-portfolio .acc-card:hover { transform:translateY(-6px); border-color:rgba(129,140,248,.58); box-shadow:0 22px 55px rgba(2,6,23,.42),0 0 28px rgba(99,102,241,.08); }
+                .accounts-portfolio .acc-card:focus-visible { outline:2px solid #818cf8; outline-offset:3px; }
+                .accounts-portfolio .acc-progress { transform-origin:left; transition:width 1.1s cubic-bezier(.16,1,.3,1); }
+                .accounts-portfolio .acc-filter { transition:all .22s ease; }
+                .accounts-portfolio .acc-filter:hover { transform:translateY(-1px); }
+                .accounts-portfolio .acc-search:focus { box-shadow:0 0 0 4px rgba(99,102,241,.12); }
+                @media (prefers-reduced-motion: reduce) {
+                    .accounts-portfolio .acc-enter,.accounts-portfolio .acc-kpi,.accounts-portfolio .acc-card,.accounts-portfolio .acc-progress { animation:none!important; transition:none!important; }
+                }
+                /* Premium light-mode treatment for the All Accounts workspace */
+                .mp-light .accounts-portfolio > div:first-of-type {
+                    background: linear-gradient(120deg,#ffffff 0%,#f4f6ff 52%,#eef8ff 100%) !important;
+                    border-color:rgba(99,102,241,.18)!important;
+                    box-shadow:0 22px 60px -34px rgba(59,75,145,.32),0 1px 0 rgba(255,255,255,.95) inset!important;
+                }
+                .mp-light .accounts-portfolio > div:first-of-type h2 { color:#172554!important; }
+                .mp-light .accounts-portfolio > div:first-of-type h2 span {
+                    background-image:linear-gradient(90deg,#4f46e5,#7c3aed,#0891b2)!important;
+                }
+                .mp-light .accounts-portfolio > div:first-of-type p,
+                .mp-light .accounts-portfolio > div:first-of-type .text-slate-400 { color:#64748b!important; }
+                .mp-light .accounts-portfolio > div:first-of-type .text-white { color:#172554!important; }
+                .mp-light .accounts-portfolio > div:first-of-type .text-slate-500 { color:#64748b!important; }
+                .mp-light .accounts-portfolio > div:first-of-type [class*="border-white/10"].rounded-2xl {
+                    background:rgba(255,255,255,.78)!important;border-color:rgba(99,102,241,.14)!important;
+                    box-shadow:0 8px 22px -16px rgba(30,41,59,.25);
+                }
+                .mp-light .accounts-portfolio > div:first-of-type .border-t { border-color:rgba(99,102,241,.14)!important; }
+                .mp-light .accounts-portfolio .acc-kpi {
+                    background:linear-gradient(145deg,#fff,#f7f8ff)!important;
+                    border-color:#e2e8f0!important;
+                    box-shadow:0 8px 24px -18px rgba(30,41,59,.28),0 1px 0 #fff inset!important;
+                }
+                .mp-light .accounts-portfolio .acc-kpi:hover { border-color:#a5b4fc!important;box-shadow:0 18px 36px -22px rgba(79,70,229,.3)!important; }
+                .mp-light .accounts-portfolio .acc-kpi .text-white { color:#172554!important; }
+                .mp-light .accounts-portfolio .acc-kpi .text-slate-500 { color:#64748b!important; }
+                .mp-light .accounts-portfolio .acc-card {
+                    background:linear-gradient(155deg,#fff 0%,#f9faff 58%,#f2f7ff 100%)!important;
+                    border-color:#e2e8f0!important;
+                    box-shadow:0 12px 32px -24px rgba(30,41,59,.34),0 1px 0 #fff inset;
+                }
+                .mp-light .accounts-portfolio .acc-card:hover { border-color:#a5b4fc!important;box-shadow:0 24px 48px -28px rgba(79,70,229,.28)!important; }
+                .mp-light .accounts-portfolio .acc-card h4,
+                .mp-light .accounts-portfolio .acc-card .text-white { color:#172554!important; }
+                .mp-light .accounts-portfolio .acc-card .text-slate-200,
+                .mp-light .accounts-portfolio .acc-card .text-slate-300 { color:#334155!important; }
+                .mp-light .accounts-portfolio .acc-card .text-slate-400,
+                .mp-light .accounts-portfolio .acc-card .text-slate-500 { color:#64748b!important; }
+                .mp-light .accounts-portfolio .acc-card [class*="bg-gradient-to-br"][class*="rounded-2xl"] {
+                    background:linear-gradient(135deg,#eef2ff,#f8fbff)!important;
+                    border-color:#e0e7ff!important;
+                    box-shadow:0 1px 0 rgba(255,255,255,.9) inset!important;
+                }
+                .mp-light .accounts-portfolio .acc-card [class*="border-[#232C45]"] {
+                    background:rgba(241,245,249,.78)!important;border-color:#e2e8f0!important;
+                }
+                .mp-light .accounts-portfolio .acc-card [class*="bg-white/10"] { background:#e2e8f0!important; }
+                .mp-light .accounts-portfolio .acc-card .border-t { border-color:#e2e8f0!important; }
+                .mp-light .accounts-portfolio .acc-card [class*="bg-indigo-500/15"] { background:rgba(79,70,229,.09)!important;color:#4338ca!important;border-color:rgba(99,102,241,.22)!important; }
+                .mp-light .accounts-portfolio > div:has(.acc-filter) {
+                    background:linear-gradient(110deg,#fff,#f6f8ff)!important;border-color:#e2e8f0!important;
+                    box-shadow:0 10px 28px -22px rgba(30,41,59,.28)!important;
+                }
+                .mp-light .accounts-portfolio .acc-filter { color:#64748b!important; }
+                .mp-light .accounts-portfolio .acc-filter:hover { background:rgba(99,102,241,.07)!important;color:#3730a3!important; }
+                .mp-light .accounts-portfolio .acc-filter[class*="bg-indigo-500/20"] { background:rgba(99,102,241,.12)!important;color:#4338ca!important; }
+                .mp-light .accounts-portfolio .acc-search { background:#fff!important;border-color:#dbe3f0!important;color:#0f172a!important; }
+                .mp-light .accounts-portfolio .acc-search::placeholder { color:#94a3b8!important; }
+                .mp-light .accounts-portfolio h3 { color:#172554!important; }
+                .mp-light .accounts-portfolio .border-dashed { background:#fff!important;border-color:#cbd5e1!important; }
+                .mp-light .accounts-portfolio .border-dashed .text-slate-200 { color:#334155!important; }
+
+                /* Refined All Accounts home: calmer surfaces, clearer hierarchy, subtle motion */
+                .accounts-portfolio { --acc-ease:cubic-bezier(.22,.75,.25,1); }
+                .accounts-portfolio > .acc-enter:first-of-type {
+                    border-radius:30px;
+                    background:
+                      radial-gradient(ellipse at 86% 4%,rgba(99,102,241,.20),transparent 34%),
+                      radial-gradient(ellipse at 8% 100%,rgba(34,211,238,.09),transparent 36%),
+                      linear-gradient(125deg,#151d38 0%,#10182d 52%,#0b1222 100%);
+                    box-shadow:0 24px 70px -42px rgba(2,6,23,.72),0 1px 0 rgba(255,255,255,.07) inset;
+                }
+                .accounts-portfolio .acc-kpi {
+                    min-height:116px;
+                    border-radius:20px;
+                    background:linear-gradient(145deg,rgba(24,34,59,.96),rgba(14,20,38,.98));
+                    border-color:rgba(148,163,184,.16);
+                    box-shadow:0 10px 28px -22px rgba(0,0,0,.7),0 1px 0 rgba(255,255,255,.035) inset;
+                }
+                .accounts-portfolio .acc-kpi:after { width:3px; opacity:.72; }
+                .accounts-portfolio .acc-card {
+                    border-radius:24px;
+                    background:linear-gradient(155deg,rgba(22,31,54,.98),rgba(12,19,35,.99));
+                    border-color:rgba(148,163,184,.17);
+                    box-shadow:0 12px 32px -25px rgba(0,0,0,.85),0 1px 0 rgba(255,255,255,.035) inset;
+                }
+                .accounts-portfolio .acc-card:hover {
+                    transform:translateY(-5px);
+                    box-shadow:0 24px 48px -28px rgba(0,0,0,.8),0 0 0 1px rgba(129,140,248,.12);
+                }
+                .accounts-portfolio .acc-card .relative.space-y-4 { padding:22px; }
+                .accounts-portfolio .acc-card .rounded-2xl.border.border-white\\/\\[0\\.08\\] {
+                    background:linear-gradient(135deg,rgba(99,102,241,.10),rgba(15,23,42,.35));
+                    border-color:rgba(148,163,184,.14);
+                }
+                .accounts-portfolio .acc-card .grid.grid-cols-2 > div {
+                    border-color:rgba(148,163,184,.13);
+                    background:rgba(255,255,255,.025);
+                    transition:background .25s ease,border-color .25s ease;
+                }
+                .accounts-portfolio .acc-card:hover .grid.grid-cols-2 > div {
+                    border-color:rgba(129,140,248,.18);
+                    background:rgba(99,102,241,.045);
+                }
+                .accounts-portfolio .acc-filter { border-radius:11px; }
+                .accounts-portfolio .acc-search { border-radius:13px; min-height:40px; }
+                .accounts-portfolio .acc-card .acc-progress { box-shadow:0 0 10px currentColor; }
+                .accounts-portfolio .acc-card:nth-child(2n) { animation-delay:90ms; }
+                .accounts-portfolio .acc-card:nth-child(3n) { animation-delay:160ms; }
+                .mp-light .accounts-portfolio .acc-kpi {
+                    background:linear-gradient(145deg,#fff 0%,#f8faff 100%)!important;
+                    border-color:#e5eaf4!important;
+                    box-shadow:0 12px 30px -24px rgba(30,41,59,.30),0 1px 0 #fff inset!important;
+                }
+                .mp-light .accounts-portfolio .acc-card {
+                    background:linear-gradient(155deg,#fff 0%,#fbfcff 62%,#f5f8ff 100%)!important;
+                    border-color:#e3e9f3!important;
+                    box-shadow:0 14px 36px -27px rgba(30,41,59,.34),0 1px 0 #fff inset;
+                }
+                .mp-light .accounts-portfolio .acc-card:hover {
+                    border-color:#a5b4fc!important;
+                    box-shadow:0 24px 48px -30px rgba(79,70,229,.28)!important;
+                }
+                .mp-light .accounts-portfolio .acc-card .rounded-2xl.border.border-white\\/\\[0\\.08\\] {
+                    background:linear-gradient(135deg,#f3f5ff,#f8fbff)!important;
+                    border-color:#e6eaf4!important;
+                }
+                .mp-light .accounts-portfolio .acc-card .grid.grid-cols-2 > div {
+                    background:rgba(241,245,249,.68)!important;
+                    border-color:#e7ebf3!important;
+                }
+                @media (max-width:640px) {
+                    .accounts-portfolio { gap:1.15rem; }
+                    .accounts-portfolio .acc-card .relative.space-y-4 { padding:17px; }
+                    .accounts-portfolio .acc-kpi { min-height:104px; }
+                }
+                @media (prefers-reduced-motion: reduce) {
+                    .accounts-portfolio .acc-enter { animation:none!important; }
+                }
+            `}</style>
+
+            <div className="relative isolate overflow-hidden rounded-[28px] border border-indigo-400/20 bg-gradient-to-br from-[#171D3A] via-[#10182D] to-[#0B1222] p-5 shadow-[0_20px_65px_rgba(2,6,23,.28)] sm:p-7 acc-enter">
+                <div className="pointer-events-none absolute -right-16 -top-24 h-64 w-64 rounded-full bg-indigo-500/20 blur-3xl" style={{ animation: 'accGlow 7s ease-in-out infinite' }} />
+                <div className="pointer-events-none absolute -bottom-28 right-1/3 h-52 w-52 rounded-full bg-cyan-400/10 blur-3xl" />
+                <div className="relative flex flex-col justify-between gap-5 lg:flex-row lg:items-end">
+                    <div className="max-w-2xl">
+                        <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-emerald-400/20 bg-emerald-400/[0.07] px-3 py-1.5 text-[10px] font-extrabold uppercase tracking-[.18em] text-emerald-300">
+                            <span className="relative flex h-2 w-2"><span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-60" /><span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-400" /></span>
+                            Portfolio command centre
+                        </div>
+                        <h2 className="text-2xl font-black tracking-tight text-white sm:text-3xl">All <span className="bg-gradient-to-r from-indigo-300 via-violet-300 to-cyan-300 bg-clip-text text-transparent">Accounts</span></h2>
+                        <p className="mt-2 max-w-xl text-xs leading-6 text-slate-400 sm:text-sm">{description}</p>
+                    </div>
+                    <div className="grid grid-cols-3 gap-2 sm:gap-3">
+                        <div className="rounded-2xl border border-white/10 bg-white/[0.045] px-3 py-3 text-center backdrop-blur-xl">
+                            <div className="text-xl font-black text-white">{accounts.length}</div><div className="mt-1 text-[9px] font-bold uppercase tracking-wider text-slate-500">Accounts</div>
+                        </div>
+                        <div className="rounded-2xl border border-white/10 bg-white/[0.045] px-3 py-3 text-center backdrop-blur-xl">
+                            <div className="text-xl font-black text-emerald-300">{totals.active}</div><div className="mt-1 text-[9px] font-bold uppercase tracking-wider text-slate-500">Active</div>
+                        </div>
+                        <div className="rounded-2xl border border-white/10 bg-white/[0.045] px-3 py-3 text-center backdrop-blur-xl">
+                            <div className={`text-xl font-black ${totals.alerts ? 'text-rose-300' : 'text-cyan-300'}`}>{totals.alerts}</div><div className="mt-1 text-[9px] font-bold uppercase tracking-wider text-slate-500">Alerts</div>
+                        </div>
+                    </div>
+                </div>
+                <div className="relative mt-6 flex flex-wrap items-center gap-2 border-t border-white/[0.08] pt-4 text-[10px] font-semibold text-slate-400">
+                    <span className="inline-flex items-center gap-1.5"><Ico n="shield" className="h-3.5 w-3.5 text-emerald-300" /> Risk monitoring</span>
+                    <span className="text-slate-700">•</span>
+                    <span className="inline-flex items-center gap-1.5"><Ico n="grid" className="h-3.5 w-3.5 text-indigo-300" /> Live portfolio snapshot</span>
+                    <span className="text-slate-700">•</span>
+                    <span className="inline-flex items-center gap-1.5"><Ico n="edit" className="h-3.5 w-3.5 text-cyan-300" /> Funded & live accounts</span>
+                </div>
+            </div>
+
+            <div className="flex flex-wrap items-end justify-between gap-3">
+                <div>
+                    <div className="flex items-center gap-2">
+                        <h3 className="text-base font-black text-white">{title}</h3>
+                        <span className="rounded-full border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-1 text-[10px] font-extrabold text-indigo-300">{accounts.length} ACCOUNTS</span>
+                    </div>
+                    <p className="mt-1 text-xs text-slate-400">{description}</p>
+                </div>
+                <div className="text-[11px] text-slate-500">Updated from closed trades</div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                {tile('Combined tracked balance', fm(totals.totalBalance), `Starting capital ${fm(totals.totalStarting)}`)}
+                {tile('Total net P&L', `${totals.totalPnl >= 0 ? '+' : ''}${fm(totals.totalPnl)}`, `${totals.totalStarting > 0 ? `${((totals.totalPnl / totals.totalStarting) * 100).toFixed(2)}% return on starting capital` : 'Add starting balances to calculate return'}`, totals.totalPnl >= 0 ? 'text-emerald-400' : 'text-rose-400')}
+                {tile('Closed trades', totals.totalTrades.toLocaleString('en-US'), `${totals.active} active · ${totals.breached} breached · ${totals.funded} funded · ${totals.live} live`)}
+                {tile('Combined win rate', `${totals.winRate.toFixed(1)}%`, `${totals.totalWins} wins · ${totals.totalTrades - totals.totalWins} losses`, totals.winRate >= 50 ? 'text-emerald-400' : 'text-amber-300')}
+            </div>
+
+            <div className="flex flex-col gap-3 rounded-2xl border border-[#293451] bg-gradient-to-r from-[#121B31] to-[#0E1426] p-3 shadow-lg shadow-black/10 sm:flex-row sm:items-center sm:justify-between acc-enter">
+                <div className="flex flex-wrap gap-1.5">
+                    {filterOptions.map(option => (
+                        <button key={option.id} type="button" onClick={() => setFilter(option.id)}
+                            className={`acc-filter rounded-xl px-3 py-2 text-[11px] font-bold transition ${filter === option.id ? 'bg-indigo-500/20 text-indigo-300 ring-1 ring-inset ring-indigo-500/40' : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'}`}>
+                            {option.label}<span className="ml-1.5 opacity-60">{option.count}</span>
+                        </button>
+                    ))}
+                </div>
+                <label className="relative block w-full sm:max-w-[260px]">
+                    <Ico n="search" className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
+                    <input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search account or firm…"
+                        className="acc-search w-full rounded-xl border border-[#2A3653] bg-[#141B30] py-2.5 pl-9 pr-3 text-xs font-semibold text-slate-200 outline-none transition placeholder:text-slate-500 focus:border-indigo-400/70" />
+                </label>
+            </div>
+
+            {visible.length > 0 ? (
+                <div className="grid grid-cols-1 gap-4 xl:grid-cols-2 2xl:grid-cols-3">
+                    {visible.map(({ account: a, list, metrics: m, wins, losses, winRate, returnPct, noLimits, health }) => {
+                        const accountNumber = accounts.findIndex(item => item.id === a.id) + 1;
+                        const isSelected = a.id === activeId;
+                        const status = effectiveAccountStatus(a, m);
+                        const statusColor = status.toLowerCase() === 'breached' ? '#F43F5E' : status.toLowerCase() === 'passed' ? '#22C55E' : status.toLowerCase() === 'closed' ? '#94A3B8' : '#60A5FA';
+                        const dailyPct = m.dailyLimit > 0 ? Math.max(0, Math.min(100, m.dailyRatio * 100)) : 0;
+                        const ddPct = m.dd > 0 ? Math.max(0, Math.min(100, m.ddRatio * 100)) : 0;
+                        return (
+                            <article key={a.id} role="button" tabIndex={0} onClick={() => onOpenAccount(a.id)} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onOpenAccount(a.id); } }} style={{ animationDelay: `${Math.min(accounts.findIndex(item => item.id === a.id) * 75, 525)}ms`, '--account-accent': a.color || '#6366F1' }} className={`acc-card acc-enter group relative cursor-pointer overflow-hidden rounded-[22px] border bg-gradient-to-br from-[#121B30] via-[#0E1629] to-[#0B1222] focus:outline-none ${isSelected ? 'border-indigo-400/80 shadow-[0_0_0_1px_rgba(99,102,241,0.18),0_18px_50px_rgba(79,70,229,.10)]' : 'border-[#293451]'}`}>
+                                <div className="absolute inset-x-0 top-0 h-[3px]" style={{ background: `linear-gradient(90deg, ${a.color || '#6366F1'}, transparent 90%)` }} />
+                                <div className="pointer-events-none absolute -right-16 -top-20 h-44 w-44 rounded-full opacity-[0.07] blur-3xl transition-opacity duration-500 group-hover:opacity-20" style={{ background: a.color || '#6366F1' }} />
+                                <div className="relative space-y-4 p-5">
+                                    <div className="flex items-start justify-between gap-3">
+                                        <div className="flex min-w-0 items-center gap-3">
+                                            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border text-sm font-black shadow-lg transition-transform duration-300 group-hover:scale-110 group-hover:rotate-3" style={{ borderColor: `${a.color || '#6366F1'}55`, background: `${a.color || '#6366F1'}18`, color: a.color || '#A5B4FC' }}>
+                                                {accountNumber}
+                                            </div>
+                                            <div className="min-w-0">
+                                                <div className="flex items-center gap-2 min-w-0"><h4 className="truncate text-sm font-black text-white">{a.name}</h4><span className="shrink-0 rounded-md border border-white/10 px-1.5 py-0.5 text-[9px] font-extrabold tracking-wide text-slate-500">ACCOUNT {accountNumber}</span></div>
+                                                <p className="mt-0.5 truncate text-[11px] text-slate-500">{a.firm || (isLiveAcc(a) ? 'Broker not set' : 'Prop firm not set')} · {isLiveAcc(a) ? 'Live account' : `${a.type || 'Funded'}${a.phase ? ` · ${a.phase}` : ''}`}</p>
+                                            </div>
+                                        </div>
+                                        <div className="flex shrink-0 flex-col items-end gap-1.5">
+                                            <span className="rounded-full px-2.5 py-1 text-[9px] font-extrabold uppercase tracking-wider" style={{ color: statusColor, background: `${statusColor}18`, border: `1px solid ${statusColor}44` }}>{status}</span>
+                                            <span className="text-[10px] font-bold" style={{ color: health.color }}>{health.label}</span>
+                                        </div>
+                                    </div>
+
+                                    <div className="relative overflow-hidden rounded-2xl border border-white/[0.08] bg-gradient-to-br from-[#1A2540]/90 to-[#10182B]/90 p-4 shadow-inner">
+                                        <div className="flex items-end justify-between gap-3">
+                                            <div className="min-w-0">
+                                                <div className="text-[10px] font-extrabold uppercase tracking-widest text-slate-500">Tracked balance</div>
+                                                <div className="mt-1 truncate text-2xl font-black tracking-tight text-white">{fm(m.bal)}</div>
+                                            </div>
+                                            <div className="text-right">
+                                                <div className={`text-sm font-black ${m.profit >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{m.profit >= 0 ? '+' : ''}{fm(m.profit)}</div>
+                                                <div className={`mt-0.5 text-[10px] font-bold ${returnPct >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{returnPct >= 0 ? '+' : ''}{returnPct.toFixed(2)}% return</div>
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    <div className="grid grid-cols-2 gap-3">
+                                        <div className="rounded-xl border border-[#232C45] bg-[#141B30]/50 p-3">
+                                            <div className="text-[9px] font-extrabold uppercase tracking-widest text-slate-500">Starting balance</div>
+                                            <div className="mt-1 text-sm font-black text-slate-200">{fm(m.B0)}</div>
+                                        </div>
+                                        <div className="rounded-xl border border-[#232C45] bg-[#141B30]/50 p-3">
+                                            <div className="text-[9px] font-extrabold uppercase tracking-widest text-slate-500">Trades · win rate</div>
+                                            <div className="mt-1 text-sm font-black text-slate-200">{list.length} <span className="text-slate-500">·</span> <span className={winRate >= 50 ? 'text-emerald-400' : 'text-amber-300'}>{winRate.toFixed(1)}%</span></div>
+                                            <div className="mt-0.5 text-[10px] text-slate-500">{wins} wins · {losses} losses</div>
+                                        </div>
+                                        <div className="rounded-xl border border-[#232C45] bg-[#141B30]/50 p-3">
+                                            <div className="text-[9px] font-extrabold uppercase tracking-widest text-slate-500">Today's P&L</div>
+                                            <div className={`mt-1 text-sm font-black ${m.todayPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{m.todayPnl >= 0 ? '+' : ''}{fm(m.todayPnl)}</div>
+                                        </div>
+                                        <div className="rounded-xl border border-[#232C45] bg-[#141B30]/50 p-3">
+                                            <div className="text-[9px] font-extrabold uppercase tracking-widest text-slate-500">Peak balance</div>
+                                            <div className="mt-1 text-sm font-black text-slate-200">{fm(m.peak)}</div>
+                                        </div>
+                                    </div>
+
+                                    <div className="space-y-3">
+                                        <div>
+                                            <div className="mb-1.5 flex items-center justify-between gap-2 text-[10px]">
+                                                <span className="font-bold text-slate-400">Daily loss limit</span>
+                                                <span className="font-extrabold text-slate-300">{m.dailyLimit > 0 ? `${dailyPct.toFixed(0)}% used` : 'Not set'}</span>
+                                            </div>
+                                            <div className="h-1.5 overflow-hidden rounded-full bg-white/10"><div className="acc-progress h-full rounded-full transition-all" style={{ width: `${dailyPct}%`, background: dailyPct >= 75 ? '#F43F5E' : dailyPct >= 50 ? '#F59E0B' : '#22C55E' }} /></div>
+                                            <div className="mt-1 text-[10px] text-slate-500">{m.dailyLimit > 0 ? `${fm(Math.max(0, m.dailyLeft))} remaining today` : 'No daily cap configured'}</div>
+                                        </div>
+                                        <div>
+                                            <div className="mb-1.5 flex items-center justify-between gap-2 text-[10px]">
+                                                <span className="font-bold text-slate-400">Maximum drawdown</span>
+                                                <span className="font-extrabold text-slate-300">{m.dd > 0 ? `${ddPct.toFixed(0)}% used` : 'Not set'}</span>
+                                            </div>
+                                            <div className="h-1.5 overflow-hidden rounded-full bg-white/10"><div className="acc-progress h-full rounded-full transition-all" style={{ width: `${ddPct}%`, background: ddPct >= 75 ? '#F43F5E' : ddPct >= 50 ? '#F59E0B' : '#22C55E' }} /></div>
+                                            <div className="mt-1 text-[10px] text-slate-500">{m.dd > 0 ? `${fm(Math.max(0, m.ddLeft))} remaining above the floor` : 'No drawdown cap configured'}</div>
+                                        </div>
+                                        {m.target > 0 && (
+                                            <div>
+                                                <div className="mb-1.5 flex items-center justify-between gap-2 text-[10px]">
+                                                    <span className="font-bold text-slate-400">Profit target</span>
+                                                    <span className="font-extrabold text-slate-300">{m.targetProgress.toFixed(0)}%</span>
+                                                </div>
+                                                <div className="h-1.5 overflow-hidden rounded-full bg-white/10"><div className="acc-progress h-full rounded-full bg-gradient-to-r from-indigo-500 to-cyan-400 transition-all" style={{ width: `${m.targetProgress}%` }} /></div>
+                                            </div>
+                                        )}
+                                    </div>
+
+                                    <div className="flex items-center justify-between gap-3 border-t border-[#232C45] pt-3">
+                                        <span className="text-[10px] text-slate-500">{m.days} trading days · Since {a.startDate || 'date not set'}</span>
+                                        <span className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-indigo-400/20 bg-indigo-500/15 px-3 py-2 text-[11px] font-extrabold text-indigo-200 transition-all duration-300 group-hover:border-indigo-300/50 group-hover:bg-indigo-500/25">
+                                            {actionLabel} <Ico n="right" className="h-3.5 w-3.5" />
+                                        </span>
+                                    </div>
+                                </div>
+                            </article>
+                        );
+                    })}
+                </div>
+            ) : (
+                <div className="rounded-2xl border border-dashed border-[#334155] bg-[#0E1426]/60 px-5 py-10 text-center">
+                    <div className="text-sm font-bold text-slate-200">No matching accounts</div>
+                    <p className="mt-1 text-xs text-slate-500">Try another filter or search term.</p>
+                    <button type="button" onClick={() => { setFilter('all'); setQuery(''); }} className="mt-3 text-xs font-bold text-indigo-300 hover:text-indigo-200">Clear filters</button>
+                </div>
+            )}
+
+            <p className="text-[10px] leading-relaxed text-slate-500">Balance and risk figures are estimates based on starting balance plus saved closed-trade P&L. Floating P&L, broker fees and unrecorded adjustments are not included; payouts and withdrawals are tracked separately. Always verify official balances and limits with your broker or prop firm.</p>
+        </section>
+    );
+}
+
+function AccountCreateModal({ onClose, onSave }) {
+    const [form, setForm] = useState({ ...ACC_EMPTY });
+    const [saving, setSaving] = useState(false);
+    const [error, setError] = useState('');
+    const live = isLiveAcc(form);
+
+    const switchCategory = (key) => {
+        if ((key === 'live') === live) return;
+        const keepName = form.name;
+        const keepFirm = form.firm;
+        const keepBalance = form.startBalance;
+        const keepStartDate = form.startDate;
+        setForm(key === 'live'
+            ? { ...ACC_EMPTY, ...ACC_LIVE, name: keepName, firm: keepFirm, startBalance: keepBalance, startDate: keepStartDate }
+            : { ...ACC_EMPTY, name: keepName, firm: keepFirm, startBalance: keepBalance, startDate: keepStartDate });
+    };
+
+    const submit = async (event) => {
+        event.preventDefault();
+        if (!String(form.name || '').trim()) { setError('Please enter an account name.'); return; }
+        if (!(Number(form.startBalance) > 0)) { setError('Starting balance must be greater than zero.'); return; }
+        setSaving(true); setError('');
+        try {
+            const ok = await onSave({ ...form, name: String(form.name).trim(), startBalance: Number(form.startBalance) });
+            if (ok) onClose();
+            else setError('The account could not be saved. Please check the server message and try again.');
+        } catch (e) {
+            setError(e.message || 'The account could not be saved.');
+        } finally {
+            setSaving(false);
+        }
+    };
+
+    const selects = live
+        ? [['ddType', 'Drawdown type', ['static', 'trailing']], ['status', 'Status', ['Active', 'Closed', 'Breached']]]
+        : [['type', 'Account type', ['Challenge', 'Instant', 'Funded']], ['phase', 'Phase', ['Phase 1', 'Phase 2', 'Funded']], ['ddType', 'Drawdown type', ['static', 'trailing', 'locked']], ['status', 'Status', ['Active', 'Passed', 'Breached']]];
+
+    return (
+        <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/75 p-3 backdrop-blur-md" onClick={onClose}>
+            <div role="dialog" aria-modal="true" aria-label="Add trading account" onClick={e => e.stopPropagation()} className="max-h-[92vh] w-full max-w-3xl overflow-y-auto rounded-3xl border border-[#2B3654] bg-[#0B1222] p-5 shadow-2xl sm:p-7">
+                <div className="mb-5 flex items-start justify-between gap-3">
+                    <div>
+                        <div className="text-[10px] font-extrabold uppercase tracking-[0.2em] text-indigo-300">Account setup</div>
+                        <h2 className="mt-1 text-xl font-black text-white">Add a new account</h2>
+                        <p className="mt-1 text-xs text-slate-400">Create it here. It will appear in your All Accounts list as soon as it is saved.</p>
+                    </div>
+                    <button type="button" onClick={onClose} disabled={saving} className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[#26324E] bg-[#141B30] text-slate-400 transition hover:text-white disabled:opacity-50" aria-label="Close">✕</button>
+                </div>
+
+                <form onSubmit={submit} className="space-y-5">
+                    <div>
+                        <div className="mb-2 text-[11px] font-bold text-slate-400">Account category</div>
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                            <button type="button" onClick={() => switchCategory('funded')} className={`rounded-xl border p-3 text-left transition ${!live ? 'border-indigo-500 bg-indigo-500/10' : 'border-[#26324E] bg-[#141B30] hover:border-indigo-500/40'}`}>
+                                <div className={`text-xs font-extrabold ${!live ? 'text-indigo-300' : 'text-slate-200'}`}>Funded / Prop account</div>
+                                <div className="mt-0.5 text-[11px] text-slate-400">Challenge, instant or funded account from a prop firm</div>
+                            </button>
+                            <button type="button" onClick={() => switchCategory('live')} className={`rounded-xl border p-3 text-left transition ${live ? 'border-indigo-500 bg-indigo-500/10' : 'border-[#26324E] bg-[#141B30] hover:border-indigo-500/40'}`}>
+                                <div className={`text-xs font-extrabold ${live ? 'text-indigo-300' : 'text-slate-200'}`}>Live account</div>
+                                <div className="mt-0.5 text-[11px] text-slate-400">Your own money at a broker</div>
+                            </button>
+                        </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2 lg:grid-cols-4">
+                        {(live ? ACC_FIELDS_LIVE : ACC_FIELDS).map(([key, label, type]) => (
+                            <label key={key} className="block">
+                                <span className="mb-1 block font-bold text-slate-400">{label}</span>
+                                <input type={type} value={form[key] ?? ''} onChange={e => setForm(current => ({ ...current, [key]: e.target.value }))} className={accInput} />
+                            </label>
+                        ))}
+                        {selects.map(([key, label, options]) => (
+                            <label key={key} className="block">
+                                <span className="mb-1 block font-bold text-slate-400">{label}{key === 'ddType' ? ' (locked = trails, stops at start balance)' : ''}</span>
+                                <select value={form[key] || options[0]} onChange={e => setForm(current => ({ ...current, [key]: e.target.value }))} className={accInput}>
+                                    {options.map(option => <option key={option} value={option}>{option}</option>)}
+                                </select>
+                            </label>
+                        ))}
+                    </div>
+
+                    <div className="flex items-center gap-2 rounded-xl border border-indigo-500/20 bg-indigo-500/5 px-3 py-2.5 text-[11px] text-indigo-200">
+                        <span className="h-2.5 w-2.5 rounded-full bg-indigo-400" />
+                        MintPip will automatically assign this account a unique colour.
+                    </div>
+                    {error && <div role="alert" className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2.5 text-xs font-semibold text-rose-300">{error}</div>}
+                    <div className="flex flex-wrap justify-end gap-2 border-t border-[#26324E] pt-4">
+                        <button type="button" onClick={onClose} disabled={saving} className="rounded-xl bg-slate-800 px-5 py-2.5 text-xs font-bold text-slate-200 transition hover:bg-slate-700 disabled:opacity-50">Cancel</button>
+                        <button type="submit" disabled={saving} className="rounded-xl bg-indigo-600 px-5 py-2.5 text-xs font-extrabold text-white shadow-lg shadow-indigo-950/30 transition hover:bg-indigo-500 disabled:cursor-wait disabled:opacity-60">{saving ? 'Saving account…' : 'Save account'}</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    );
+}
+
+function AccountsPanel({ accounts, onSave, onDelete, onSelect, onOpenAccount, activeId, trades, accountTradesById, isLive }) {
     const [form, setForm] = useState(null); // null = closed
     const [payout, setPayout] = useState({ date: todayKey(), amount: '' });
     const acc = accounts.find(a => a.id === activeId) || (activeId === '__legacy' ? null : accounts[0]);
-    const m = acc ? computeAccount(acc, trades) : null;
+    const selectedAccountTrades = acc ? (accountTradesById?.[acc.id] || []) : trades;
+    const m = acc ? computeAccount(acc, selectedAccountTrades) : null;
 
     const save = async () => {
         if (!form.name.trim() || !(Number(form.startBalance) > 0)) { alert('Please enter an account name and a starting balance.'); return; }
@@ -2022,10 +2609,9 @@ function AccountsPanel({ accounts, onSave, onDelete, onSelect, activeId, trades,
     };
 
     const sumPayouts = (a) => (a.payouts || []).reduce((s, p) => s + p.amount, 0);
-    const propAccounts = accounts.filter(a => !isLiveAcc(a)); // own-money live accounts are kept out of the prop-firm fee / payout totals
-    const totalFees = propAccounts.reduce((s, a) => s + (Number(a.fee) || 0), 0);
-    const totalPayouts = propAccounts.reduce((s, a) => s + sumPayouts(a), 0);
     const h = m ? HEALTH[m.health] : null;
+    const accountStatus = acc && m ? effectiveAccountStatus(acc, m) : '';
+    const accountStatusColor = accountStatus.toLowerCase() === 'breached' ? '#F43F5E' : accountStatus.toLowerCase() === 'passed' ? '#22C55E' : accountStatus.toLowerCase() === 'closed' ? '#94A3B8' : '#60A5FA';
     const netCls = (v) => v >= 0 ? 'text-emerald-400' : 'text-rose-400';
     const card = 'p-5 rounded-2xl border bg-[#0E1426] border-[#232C45]';
     const lbl = 'text-[10px] font-extrabold uppercase tracking-widest text-slate-400';
@@ -2033,6 +2619,8 @@ function AccountsPanel({ accounts, onSave, onDelete, onSelect, activeId, trades,
     return (
         <div className="space-y-10">
             {!isLive && <div className="p-4 rounded-2xl border text-xs font-bold bg-amber-500/10 border-amber-500/30 text-amber-300">You are viewing the Backtest data. Switch to Forward Test to see funded-account metrics.</div>}
+
+            {!acc && isLive && accounts.length > 0 && <AccountsPortfolioOverview accounts={accounts} tradesByAccount={accountTradesById || {}} activeId={activeId} onOpenAccount={onOpenAccount || onSelect} />}
 
             {form && (
                 <section>
@@ -2047,9 +2635,10 @@ function AccountsPanel({ accounts, onSave, onDelete, onSelect, activeId, trades,
                                     return (
                                         <button type="button" key={key} onClick={() => {
                                             if (on) return;
+                                            const keepBreached = String(form.status || '').toLowerCase() === 'breached';
                                             setForm(key === 'live'
-                                                ? { ...form, ...ACC_LIVE }
-                                                : { ...form, type: 'Challenge', phase: 'Phase 1', status: 'Active', dailyLossPct: 5, maxDDPct: 10, targetPct: 10, profitSplit: 80 });
+                                                ? { ...form, ...ACC_LIVE, status: keepBreached ? 'Breached' : ACC_LIVE.status }
+                                                : { ...form, type: 'Challenge', phase: 'Phase 1', status: keepBreached ? 'Breached' : 'Active', dailyLossPct: 5, maxDDPct: 10, targetPct: 10, profitSplit: 80 });
                                         }} className={`text-left p-3 rounded-xl border transition ${on ? 'border-indigo-500 bg-indigo-500/10' : 'border-[#232C45] bg-[#141B30] hover:border-indigo-500/40'}`}>
                                             <div className={`text-xs font-extrabold ${on ? 'text-indigo-300' : 'text-slate-200'}`}>{title}</div>
                                             <div className="text-[11px] text-slate-400 mt-0.5">{hint}</div>
@@ -2065,8 +2654,8 @@ function AccountsPanel({ accounts, onSave, onDelete, onSelect, activeId, trades,
                                 </label>
                             ))}
                             {(isLiveAcc(form)
-                                ? [['ddType', 'Drawdown type', ['static', 'trailing']], ['status', 'Status', ['Active', 'Closed']]]
-                                : [['type', 'Account type', ['Challenge', 'Instant', 'Funded']], ['phase', 'Phase', ['Phase 1', 'Phase 2', 'Funded']], ['ddType', 'Drawdown type', ['static', 'trailing', 'locked']], ['status', 'Status', ['Active', 'Passed', 'Breached']]]
+                                ? [['ddType', 'Drawdown type', ['static', 'trailing']], ['status', 'Status', String(form.status || '').toLowerCase() === 'breached' ? ['Breached'] : ['Active', 'Closed', 'Breached']]]
+                                : [['type', 'Account type', ['Challenge', 'Instant', 'Funded']], ['phase', 'Phase', ['Phase 1', 'Phase 2', 'Funded']], ['ddType', 'Drawdown type', ['static', 'trailing', 'locked']], ['status', 'Status', String(form.status || '').toLowerCase() === 'breached' ? ['Breached'] : ['Active', 'Passed', 'Breached']]]
                             ).map(([k, label, opts]) => (
                                 <label key={k} className="block"><span className="block font-bold mb-1 text-slate-400">{label}{k === 'ddType' ? ' (locked = trails, stops at start balance)' : ''}</span>
                                     <select value={form[k]} onChange={(e) => setForm({ ...form, [k]: e.target.value })} className={accInput}>{opts.map(o => <option key={o} value={o}>{o}</option>)}</select>
@@ -2083,31 +2672,29 @@ function AccountsPanel({ accounts, onSave, onDelete, onSelect, activeId, trades,
 
             {!acc && !form && accounts.length > 0 && (
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                    <p className="text-xs text-slate-400">Pick an account from the dropdown above to see its rules, limits and payouts.</p>
-                    <button onClick={() => setForm({ ...ACC_EMPTY })} className="px-4 py-2 rounded-xl text-xs font-bold bg-[#6366F1] text-white">+ New account</button>
+                    <p className="text-xs text-slate-400">Choose an account from the portfolio cards to see its rules, limits and payouts. To add another account, return to All Accounts.</p>
                 </div>
             )}
 
             {!acc && !form && accounts.length === 0 && (
                 <div className="p-10 rounded-2xl border text-center bg-[#0E1426] border-[#232C45]">
                     <div className="text-lg font-black text-white">Track your funded and live accounts</div>
-                    <p className="text-xs text-slate-400 mt-2 max-w-md mx-auto">Add a funded account with its firm rules (daily loss, max drawdown, profit target), or a live account with your own money, and MintPip will track each one separately.</p>
-                    <button onClick={() => setForm({ ...ACC_EMPTY })} className="mt-4 px-5 py-2.5 rounded-xl text-xs font-bold bg-[#6366F1] text-white">+ Add your first account</button>
+                    <p className="text-xs text-slate-400 mt-2 max-w-md mx-auto">Return to All Accounts and use Add account to create a funded or live trading account. MintPip will track each one separately.</p>
                 </div>
             )}
 
             {acc && m && (<>
                 {/* 1. Who is this account */}
                 <section>
-                    <SectionHead title="Account details" sub="Identity and current status"
-                        right={<button onClick={() => setForm({ ...ACC_EMPTY })} className="px-3.5 py-2 rounded-xl text-xs font-bold bg-[#6366F1] text-white">+ New account</button>} />
+                    <SectionHead title="Account details" sub="Identity and current status" />
                     <div className={`${card} flex flex-wrap items-center justify-between gap-4`} style={{ borderLeft: `3px solid ${acc.color || '#6366F1'}` }}>
                         <div>
                             <div className="text-lg font-black text-white">{acc.name}</div>
-                            <div className="text-xs text-slate-400 mt-1">{isLiveAcc(acc) ? `${acc.firm || 'No broker set'} · Live account · ${acc.status}` : `${acc.firm || 'No firm set'} · ${acc.type} · ${acc.phase} · ${acc.status}`} · since {acc.startDate}</div>
+                            <div className="text-xs text-slate-400 mt-1">{isLiveAcc(acc) ? `${acc.firm || 'No broker set'} · Live account · ${accountStatus}` : `${acc.firm || 'No firm set'} · ${acc.type} · ${acc.phase} · ${accountStatus}`} · since {acc.startDate}</div>
                         </div>
                         <div className="flex items-center gap-3">
-                            <span className="px-3 py-1.5 rounded-full text-[11px] font-extrabold" style={{ background: `${h.color}22`, color: h.color, border: `1px solid ${h.color}66` }}>● {h.label}</span>
+                            <span className="px-3 py-1.5 rounded-full text-[11px] font-extrabold" style={{ background: `${accountStatusColor}22`, color: accountStatusColor, border: `1px solid ${accountStatusColor}66` }}>● {accountStatus}</span>
+                            {accountStatus.toLowerCase() !== 'breached' && <span className="px-3 py-1.5 rounded-full text-[11px] font-extrabold" style={{ background: `${h.color}22`, color: h.color, border: `1px solid ${h.color}66` }}>● {h.label}</span>}
                             <button onClick={() => setForm({ ...acc })} className="px-3 py-2 rounded-xl text-xs font-bold bg-[#141B30] border border-[#232C45] text-slate-300"><Ico n="edit" /> Edit</button>
                             <button onClick={remove} className="px-3 py-2 rounded-xl text-xs font-bold bg-rose-500/10 border border-rose-500/30 text-rose-400"><Ico n="trash" /> Delete</button>
                         </div>
@@ -2188,45 +2775,7 @@ function AccountsPanel({ accounts, onSave, onDelete, onSelect, activeId, trades,
                     </div>
                 </section>
 
-                {/* 4. Portfolio-wide totals, kept apart from the selected account */}
-                <section>
-                    <SectionHead title="All accounts" sub="Fees and payouts across your funded accounts (live accounts are listed but not included in the totals). Click a row to switch to it." />
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-4">
-                        <div className={card}><div className={lbl}>Fees paid</div><div className="text-white font-black text-xl mt-1">{fm(totalFees)}</div></div>
-                        <div className={card}><div className={lbl}>Payouts received</div><div className="text-emerald-400 font-black text-xl mt-1">{fm(totalPayouts)}</div></div>
-                        <div className={card}><div className={lbl}>Net (payouts − fees)</div><div className={`font-black text-xl mt-1 ${netCls(totalPayouts - totalFees)}`}>{fm(totalPayouts - totalFees)}</div></div>
-                    </div>
-                    <div className="rounded-2xl border bg-[#0E1426] border-[#232C45] overflow-x-auto">
-                        <table className="w-full text-xs min-w-[520px]">
-                            <thead>
-                                <tr className="text-left text-slate-400">
-                                    <th className="px-5 py-3 font-bold">Account</th>
-                                    <th className="px-3 py-3 font-bold">Status</th>
-                                    <th className="px-3 py-3 font-bold text-right">Fee</th>
-                                    <th className="px-3 py-3 font-bold text-right">Payouts</th>
-                                    <th className="px-5 py-3 font-bold text-right">Net</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                {accounts.map(a => {
-                                    const pay = sumPayouts(a), fee = Number(a.fee) || 0;
-                                    return (
-                                        <tr key={a.id} onClick={() => onSelect && onSelect(a.id)} className={`cursor-pointer border-t border-[#232C45] transition ${a.id === acc.id ? 'bg-indigo-500/10' : 'hover:bg-white/5'}`}>
-                                            <td className="px-5 py-3">
-                                                <span className="inline-flex items-center gap-2 font-bold text-white"><i style={{ width: 8, height: 8, borderRadius: 99, background: a.color || '#6366F1', display: 'inline-block' }}></i>{a.name}</span>
-                                                <span className="text-slate-400"> · {a.type}</span>
-                                            </td>
-                                            <td className="px-3 py-3 text-slate-300">{a.status}</td>
-                                            <td className="px-3 py-3 text-right text-slate-300">{isLiveAcc(a) ? '—' : fm(fee)}</td>
-                                            <td className="px-3 py-3 text-right text-emerald-400 font-bold">{fm(pay)}{isLiveAcc(a) ? <span className="text-slate-500 font-semibold"> w/d</span> : null}</td>
-                                            <td className={`px-5 py-3 text-right font-black ${isLiveAcc(a) ? 'text-slate-500' : netCls(pay - fee)}`}>{isLiveAcc(a) ? '—' : fm(pay - fee)}</td>
-                                        </tr>
-                                    );
-                                })}
-                            </tbody>
-                        </table>
-                    </div>
-                </section>
+                {/* All information on this page belongs to the selected account only. */}
             </>)}
         </div>
     );
@@ -2377,69 +2926,13 @@ const TAB_META = {
     analyzer: ['ICT Chart Analyzer', 'A second opinion on your chart from a vision AI']
 };
 
-function AccountDropdown({ accounts, activeId, setActiveId, trades, legacyCount, onManage }) {
-    const [open, setOpen] = useState(false);
-    const wrapRef = useRef(null);
-    useEffect(() => {
-        if (!open) return;
-        const onDown = (e) => { if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false); };
-        const onKey = (e) => { if (e.key === 'Escape') setOpen(false); };
-        document.addEventListener('mousedown', onDown);
-        document.addEventListener('keydown', onKey);
-        return () => { document.removeEventListener('mousedown', onDown); document.removeEventListener('keydown', onKey); };
-    }, [open]);
-
-    const acc = accounts.find(a => a.id === activeId);
-    const isLegacy = activeId === '__legacy';
-    const dot = (c) => <i style={{ width: 9, height: 9, borderRadius: 99, background: c, display: 'inline-block', flexShrink: 0 }}></i>;
-    const pick = (id) => { setActiveId(id); setOpen(false); };
-    const row = (id, color, title, sub) => (
-        <button key={id} type="button" role="option" aria-selected={id === activeId} onClick={() => pick(id)}
-            className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-left transition ${id === activeId ? 'bg-indigo-500/15' : 'hover:bg-white/5'}`}>
-            {dot(color)}
-            <span className="flex-1 min-w-0">
-                <span className="block text-xs font-bold text-white truncate">{title}</span>
-                <span className="block text-[11px] text-slate-400 truncate">{sub}</span>
-            </span>
-            {id === activeId && <Ico n="check" className="w-4 h-4 text-indigo-400" />}
-        </button>
-    );
-
-    return (
-        <div className="relative" ref={wrapRef}>
-            <button type="button" onClick={() => setOpen(o => !o)} aria-haspopup="listbox" aria-expanded={open}
-                className="flex items-center gap-3 w-full sm:w-[300px] pl-3.5 pr-3 py-2.5 rounded-xl border bg-[#141B30] border-[#232C45] hover:border-indigo-500/50 transition text-left"
-                style={acc ? { borderLeft: `3px solid ${acc.color || '#6366F1'}` } : undefined}>
-                <span className="flex-1 min-w-0">
-                    <span className="block text-[10px] font-extrabold uppercase tracking-widest text-slate-500">Account</span>
-                    <span className="block text-sm font-black text-white truncate">{isLegacy ? 'Unassigned trades' : acc ? acc.name : 'Select an account'}</span>
-                    <span className="block text-[11px] text-slate-400 truncate">{acc ? `${acc.firm || (isLiveAcc(acc) ? 'No broker set' : 'No firm set')} · ${isLiveAcc(acc) ? 'Live account' : acc.type}` : isLegacy ? `${legacyCount} older trades` : 'Choose which account to view'}</span>
-                </span>
-                <svg className={`w-4 h-4 text-slate-400 transition-transform ${open ? 'rotate-180' : ''}`} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M6 9l6 6 6-6" /></svg>
-            </button>
-            {open && (
-                <div role="listbox" className="absolute right-0 left-0 sm:left-auto sm:w-[340px] mt-2 z-40 rounded-xl border bg-[#0E1426] border-[#232C45] p-1.5 max-h-[70vh] overflow-y-auto" style={{ boxShadow: '0 24px 60px -12px rgba(0,0,0,.55)' }}>
-                    <div className="px-3 pt-2 pb-1.5 text-[10px] font-extrabold uppercase tracking-widest text-slate-500">Your accounts</div>
-                    {accounts.map(a => row(a.id, a.color || '#6366F1', a.name, `${a.firm || (isLiveAcc(a) ? 'No broker set' : 'No firm set')} · ${isLiveAcc(a) ? 'Live account' : a.type} · ${a.status}`))}
-                    {legacyCount > 0 && (<>
-                        <div className="px-3 pt-3 pb-1.5 text-[10px] font-extrabold uppercase tracking-widest text-slate-500">Other</div>
-                        {row('__legacy', '#64748B', 'Unassigned trades', `${legacyCount} trades saved before accounts existed`)}
-                    </>)}
-                    <div className="mt-1.5 pt-1.5 border-t border-[#232C45]">
-                        <button type="button" onClick={() => { setOpen(false); onManage(); }} className="w-full px-3 py-2.5 rounded-lg text-left text-xs font-bold text-indigo-400 hover:bg-white/5 transition">Manage accounts</button>
-                    </div>
-                </div>
-            )}
-        </div>
-    );
-}
-
-function PageToolbar({ tab, isLive, accounts, activeId, setActiveId, trades, legacyCount, onManage }) {
+function PageToolbar({ tab, isLive, accounts, activeId, setActiveId, trades, accountTradesById = {}, legacyCount, onManage }) {
     const [title, sub] = TAB_META[tab] || TAB_META.overview;
     const hasAccounts = isLive && accounts.length > 0;
     const acc = hasAccounts ? accounts.find(a => a.id === activeId) : null;
-    const m = acc ? computeAccount(acc, trades) : null;
-    const h = m ? HEALTH[m.health] : null;
+    const m = acc ? computeAccount(acc, accountTradesById[acc.id] || trades) : null;
+    const accountStatus = acc && m ? effectiveAccountStatus(acc, m) : '';
+    const accountStatusColor = accountStatus.toLowerCase() === 'breached' ? '#F43F5E' : accountStatus.toLowerCase() === 'passed' ? '#22C55E' : accountStatus.toLowerCase() === 'closed' ? '#94A3B8' : '#60A5FA';
     const showStats = m && (tab === 'overview' || tab === 'analytics');
     const cell = (label, value, cls = 'text-white') => (
         <div className="min-w-0">
@@ -2454,7 +2947,6 @@ function PageToolbar({ tab, isLive, accounts, activeId, setActiveId, trades, leg
                     <h2 className="text-xl font-black text-white">{title}</h2>
                     <p className="text-xs text-slate-400 mt-1">{isLive ? sub : 'Backtest data. Not linked to a funded account.'}</p>
                 </div>
-                {hasAccounts && <AccountDropdown accounts={accounts} activeId={activeId} setActiveId={setActiveId} trades={trades} legacyCount={legacyCount} onManage={onManage} />}
             </div>
             {isLive && accounts.length === 0 && (
                 <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-2xl border bg-[#0E1426] border-[#232C45]">
@@ -2468,7 +2960,7 @@ function PageToolbar({ tab, isLive, accounts, activeId, setActiveId, trades, leg
                     {cell('Today', `${m.todayPnl >= 0 ? '+' : ''}${fm(m.todayPnl)}`, m.todayPnl >= 0 ? 'text-emerald-400' : 'text-rose-400')}
                     {cell('Daily loss left', fm(Math.max(0, m.dailyLeft)))}
                     {cell('Drawdown room', fm(Math.max(0, m.ddLeft)))}
-                    <div><span className="inline-flex px-3 py-1.5 rounded-full text-[11px] font-extrabold" style={{ background: `${h.color}22`, color: h.color, border: `1px solid ${h.color}66` }}>● {h.label}</span></div>
+                    <div><span className="inline-flex px-3 py-1.5 rounded-full text-[11px] font-extrabold" style={{ background: `${accountStatusColor}22`, color: accountStatusColor, border: `1px solid ${accountStatusColor}66` }}>● {accountStatus}</span></div>
                 </div>
             )}
             {isLive && activeId === '__legacy' && tab !== 'accounts' && (
@@ -2848,6 +3340,10 @@ function MintPipApp() {
     const [isDeleting, setIsDeleting] = useState(false);
     // Funded accounts + which one is selected (declared early: risk rules depend on them)
     const [accounts, setAccounts] = useState([]);
+    const [accountsReady, setAccountsReady] = useState(false);
+    // Always start at the account chooser after the app opens or the user logs in.
+    const [showAccountPicker, setShowAccountPicker] = useState(true);
+    const [showAddAccountModal, setShowAddAccountModal] = useState(false);
     const [activeAccountId, setActiveAccountId] = useState(() => { try { return localStorage.getItem('mp-active-account') || ''; } catch (e) { return ''; } });
     const [settings, setSettings] = useState(() => {
         try {
@@ -3114,11 +3610,35 @@ function MintPipApp() {
         window.addEventListener('keydown', onKey);
         return () => window.removeEventListener('keydown', onKey);
     }, []);
-    const bootDone = (dataReady && minDone) || failsafe;
+    const bootDone = (dataReady && accountsReady && minDone) || failsafe;
     // Funded accounts (stored in MongoDB via /api/accounts)
-    const ACCOUNT_COLORS = ['#6366F1', '#10B981', '#F59E0B', '#EC4899', '#06B6D4', '#8B5CF6'];
     const [legacyCount, setLegacyCount] = useState(0);
     const rawDocsRef = useRef(null);
+    const accountTradesById = useMemo(() => {
+        const raw = rawDocsRef.current;
+        if (activeDatabase !== 'live' || !raw || raw.dbType !== 'live' || !Array.isArray(raw.list)) return {};
+        const grouped = {};
+        raw.list.forEach(item => {
+            const id = String(item.accountId || '').trim();
+            if (!id) return;
+            const profit = Number(item.profitAmount) || 0;
+            const loss = Number(item.lossAmount) || 0;
+            const pnl = profit > 0 ? profit : loss > 0 ? -Math.abs(loss) : 0;
+            const outcome = item.outcome || (pnl >= 0 ? 'Win' : 'Loss');
+            if (!grouped[id]) grouped[id] = [];
+            grouped[id].push({
+                date: item.date ? String(item.date).slice(0, 10) : 'N/A',
+                createdAt: item.createdAt || '',
+                pnl,
+                result: String(outcome).toLowerCase().includes('win') ? 'Win' : 'Loss'
+            });
+        });
+        Object.values(grouped).forEach(list => list.sort((a, b) => {
+            if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+            return String(a.createdAt).localeCompare(String(b.createdAt));
+        }));
+        return grouped;
+    }, [trades, accounts, activeDatabase]);
     const accountRef = useRef({ id: '', hasAccounts: false });
     accountRef.current = { id: activeAccountId, hasAccounts: accounts.length > 0 };
     const normAcc = (a) => ({ ...a, id: a._id || a.id, payouts: (a.payouts || []).map(p => ({ ...p, id: p._id || p.id || `${p.date}-${p.amount}` })) });
@@ -3131,8 +3651,23 @@ function MintPipApp() {
         try {
             const r = await fetch(`${API_BASE}/api/accounts`);
             const d = await r.json();
-            if (Array.isArray(d)) setAccounts(d.map(normAcc));
-        } catch (e) { /* accounts stay empty */ }
+            if (Array.isArray(d)) {
+                const original = d.map(normAcc);
+                const coloured = ensureUniqueAccountColors(original);
+                setAccounts(coloured);
+                // Persist any legacy duplicate/missing colours so the same unique palette is retained next time.
+                coloured.forEach((account, index) => {
+                    const before = String(original[index].color || '').trim().toUpperCase();
+                    const after = String(account.color || '').trim().toUpperCase();
+                    if (account.id && before !== after) {
+                        fetch(`${API_BASE}/api/accounts/${account.id}`, {
+                            method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ color: account.color })
+                        }).catch(() => { /* the UI still has unique colours for this session */ });
+                    }
+                });
+            }
+        } catch (e) { /* accounts stay empty; the chooser will offer account setup */ }
+        finally { setAccountsReady(true); }
     };
     useEffect(() => { loadAccounts(); }, []);
     useEffect(() => {
@@ -3146,16 +3681,32 @@ function MintPipApp() {
     const saveAccount = async (acc) => {
         const body = { ...acc, payouts: (acc.payouts || []).map(p => ({ date: p.date, amount: p.amount })) };
         delete body.id; delete body._id;
-        if (!acc.id) body.color = ACCOUNT_COLORS[accounts.length % ACCOUNT_COLORS.length];
+        if (!acc.id) body.color = getUniqueAccountColor(accounts);
         try {
             const res = await fetch(acc.id ? `${API_BASE}/api/accounts/${acc.id}` : `${API_BASE}/api/accounts`, { method: acc.id ? 'PATCH' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
             const d = await res.json();
-            if (!res.ok) { alert(d.error || 'Could not save the account.'); return; }
+            if (!res.ok) { alert(d.error || 'Could not save the account.'); return false; }
             const saved = normAcc(d.data);
             setAccounts(prev => acc.id ? prev.map(a => a.id === saved.id ? saved : a) : [...prev, saved]);
             if (!acc.id) setActiveAccountId(saved.id);
-        } catch (e) { alert('Could not reach the server.'); }
+            return true;
+        } catch (e) { alert('Could not reach the server.'); return false; }
     };
+    const breachStatusSyncRef = useRef(new Set());
+    useEffect(() => {
+        if (!accountsReady || activeDatabase !== 'live' || !accounts.length) return;
+        accounts.forEach(account => {
+            if (String(account.status || 'Active').toLowerCase() !== 'active') return;
+            const metrics = computeAccount(account, accountTradesById[account.id] || []);
+            if (metrics.health !== 'breach' || breachStatusSyncRef.current.has(account.id)) return;
+            breachStatusSyncRef.current.add(account.id);
+            Promise.resolve(saveAccount({ ...account, status: 'Breached' })).then(saved => {
+                if (!saved) breachStatusSyncRef.current.delete(account.id);
+                else breachStatusSyncRef.current.delete(account.id);
+            }).catch(() => breachStatusSyncRef.current.delete(account.id));
+        });
+    }, [accounts, accountTradesById, accountsReady, activeDatabase]);
+
     const deleteAccount = async (acc) => {
         try {
             const res = await fetch(`${API_BASE}/api/accounts/${acc.id}`, { method: 'DELETE' });
@@ -3167,6 +3718,13 @@ function MintPipApp() {
         } catch (e) { alert('Could not reach the server.'); }
     };
     const resolveAccountId = () => newTradeForm.accountId ?? (accounts.length === 1 ? accounts[0].id : '');
+    const openAccountWorkspace = (id) => {
+        setActiveAccountId(id);
+        setActiveDatabase('live');
+        setActiveTab('overview');
+        setShowAccountPicker(false);
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+    };
 
     // Interface style: 'aurora' (indigo glass) or 'terminal' (flat, amber, monospace)
     const [uiTheme, setUiTheme] = useState(() => { try { return localStorage.getItem('mp-ui-theme') === 'terminal' ? 'terminal' : 'aurora'; } catch (e) { return 'aurora'; } });
@@ -4062,6 +4620,7 @@ function MintPipApp() {
         const maxAbsSess = Math.max(1, ...bySession.map(x => Math.abs(x.pnl)));
 
         const repAcc = activeDatabase === 'live' ? accounts.find(a => a.id === activeAccountId) : null;
+        const repAccStatus = repAcc ? effectiveAccountStatus(repAcc, computeAccount(repAcc, trades)) : '';
         const accountName = activeDatabase === 'backtest' ? 'Backtest Account' : (repAcc ? esc(repAcc.name) : (activeAccountId === '__legacy' ? 'Legacy trades (no account)' : 'Live Account'));
         const accountColor = activeDatabase === 'backtest' ? '#8B5CF6' : (repAcc && repAcc.color ? repAcc.color : '#10B981');
         // Read-only account / payout / fee summary for the report (does not touch the Accounts tab logic)
@@ -4073,7 +4632,7 @@ function MintPipApp() {
         const periodPayoutTotal = sumPayouts(accPayoutsPeriod);
         const allPayoutTotal = sumPayouts(accPayoutsAll);
         const accountBlock = repAcc ? `
-    <div class="section">Account &amp; Payouts <small>${esc(repAcc.firm || '')} ${esc(repAcc.type || '')} · ${esc(repAcc.phase || '')} · ${esc(repAcc.status || '')}</small></div>
+    <div class="section">Account &amp; Payouts <small>${esc(repAcc.firm || '')} ${esc(repAcc.type || '')} · ${esc(repAcc.phase || '')} · ${esc(repAccStatus)}</small></div>
     <div class="stats" style="grid-template-columns:repeat(5,1fr)">
         <div class="stat"><div class="l">Start Balance</div><div class="v">${usd(accStart)}</div></div>
         <div class="stat"><div class="l">Period Return</div><div class="v ${cls(totalPeriodPnL)}">${accStart > 0 ? `${totalPeriodPnL >= 0 ? '+' : '-'}${Math.abs((totalPeriodPnL / accStart) * 100).toFixed(2)}%` : '—'}</div></div>
@@ -4694,6 +5253,45 @@ function MintPipApp() {
                 </div>
             )}
 
+            {showAccountPicker ? (
+                <main className="mx-auto flex-1 w-full max-w-[1680px] px-5 py-8 sm:px-8 lg:px-12 lg:py-10 space-y-8">
+                    <div className="flex flex-wrap items-center justify-between gap-4">
+                        <div className="flex items-center gap-3">
+                            <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-indigo-500/30 bg-[#0E1426] text-indigo-400 shadow-lg shadow-indigo-950/30">
+                                <svg className="h-6 w-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M13 10V3L4 14h7v7l9-11h-7z" /></svg>
+                            </div>
+                            <div>
+                                <h1 className="text-xl font-black tracking-tight text-white">MintPip</h1>
+                                <p className="mt-0.5 text-[11px] font-medium tracking-wide text-slate-500">TRADING ACCOUNT WORKSPACE</p>
+                            </div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                            <button type="button" onClick={() => setShowAddAccountModal(true)} className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-extrabold text-white shadow-lg shadow-indigo-950/30 transition hover:bg-indigo-500"><span className="text-base leading-none">+</span> Add account</button>
+                            <button type="button" onClick={toggleTheme} title="Toggle theme" className="flex h-10 w-10 items-center justify-center rounded-xl border border-[#232C45] bg-[#0E1426] text-amber-300 transition hover:border-indigo-500/50">
+                                {isDark ? <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364-.707-.707M6.343 6.343l-.707-.707m12.728 0-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z" /></svg> : <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" /></svg>}
+                            </button>
+                        </div>
+                    </div>
+
+                    {!accountsReady ? (
+                        <div className="rounded-2xl border border-[#232C45] bg-[#0E1426]/80 p-8 text-center">
+                            <div className="mx-auto h-8 w-8 animate-spin rounded-full border-2 border-indigo-400/30 border-t-indigo-400" />
+                            <p className="mt-3 text-xs font-semibold text-slate-400">Loading your accounts…</p>
+                        </div>
+                    ) : accounts.length > 0 ? (
+                        <AccountsPortfolioOverview accounts={accounts} tradesByAccount={accountTradesById} activeId={activeAccountId} onOpenAccount={openAccountWorkspace} title="Your accounts" description="Choose an account below. The dashboard will then show data belonging to that account only." actionLabel="Select account" />
+                    ) : (
+                        <div className="rounded-3xl border border-dashed border-[#334155] bg-[#0E1426]/70 px-6 py-14 text-center">
+                            <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl border border-indigo-500/30 bg-indigo-500/10 text-indigo-300"><Ico n="shield" className="h-7 w-7" /></div>
+                            <h3 className="mt-4 text-lg font-black text-white">No accounts added yet</h3>
+                            <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-slate-400">Add your funded or live trading accounts first. They will appear here every time you open MintPip.</p>
+                            <button type="button" onClick={() => setShowAddAccountModal(true)} className="mt-5 rounded-xl bg-indigo-600 px-5 py-3 text-xs font-extrabold text-white shadow-lg shadow-indigo-950/30 transition hover:bg-indigo-500">+ Add your first account</button>
+                        </div>
+                    )}
+                    {showAddAccountModal && <AccountCreateModal onClose={() => setShowAddAccountModal(false)} onSave={saveAccount} />}
+                </main>
+            ) : (
+                <>
             {/* Top Bar */}
             <header className={`sticky top-0 z-30 px-6 lg:px-12 py-3 border-b transition-all duration-300 ${isDark ? 'bg-[#070B16]/80 border-white/15 shadow-2xl shadow-black/40' : 'bg-white/85 border-slate-200/80 shadow-sm'}`}>
                 <div className="w-full flex items-center justify-between gap-4 flex-wrap">
@@ -4717,6 +5315,9 @@ function MintPipApp() {
                             </div>
                         </div>
 
+                        <button type="button" onClick={() => { setActiveDatabase('live'); setShowAccountPicker(true); window.scrollTo({ top: 0, behavior: 'smooth' }); }} className={`inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-bold transition ${isDark ? 'border-indigo-500/30 bg-indigo-500/10 text-indigo-300 hover:bg-indigo-500/20' : 'border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100'}`} title="Return to account selection">
+                            <Ico n="grid" className="h-4 w-4" /> All Accounts
+                        </button>
                         <div className={`flex items-center p-1 rounded-xl border ${isDark ? 'bg-[#0E1426] border-white/10' : 'bg-slate-100 border-slate-200'}`}>
                             <button
                                 onClick={() => setActiveDatabase('live')}
@@ -4866,7 +5467,7 @@ function MintPipApp() {
                     </div>
                 ))}
 
-                <PageToolbar tab={activeTab} isLive={activeDatabase === 'live'} accounts={accounts} activeId={activeAccountId} setActiveId={setActiveAccountId} trades={trades} legacyCount={legacyCount} onManage={() => setActiveTab('accounts')} />
+                {activeTab !== 'lab' && <PageToolbar tab={activeTab} isLive={activeDatabase === 'live'} accounts={accounts} activeId={activeAccountId} setActiveId={setActiveAccountId} trades={trades} accountTradesById={accountTradesById} legacyCount={legacyCount} onManage={() => setActiveTab('accounts')} />}
 
                 {activeTab === 'overview' && activeDatabase === 'live' && <AccountGuard account={accounts.find(a => a.id === activeAccountId) || accounts[0]} trades={trades} />}
 
@@ -4875,7 +5476,7 @@ function MintPipApp() {
                 {activeTab === 'analyzer' && <ChartAnalyzer apiBase={API_BASE} onUseInJournal={openTradeFromAnalysis} />}
 
                 {activeTab === 'accounts' && (
-                    <AccountsPanel accounts={accounts} onSave={saveAccount} onDelete={deleteAccount} onSelect={setActiveAccountId} activeId={activeAccountId} trades={trades} isLive={activeDatabase === 'live'} />
+                    <AccountsPanel accounts={accounts} onSave={saveAccount} onDelete={deleteAccount} onSelect={setActiveAccountId} onOpenAccount={openAccountWorkspace} activeId={activeAccountId} trades={trades} accountTradesById={accountTradesById} isLive={activeDatabase === 'live'} />
                 )}
 
                 {activeTab === 'overview' && (<>
@@ -5381,6 +5982,8 @@ function MintPipApp() {
                 </section>
                 </>)}
             </main>
+                </>
+            )}
 
             
 {/* 🌟 FULL ADVANCED ADD TRADE MODAL */}

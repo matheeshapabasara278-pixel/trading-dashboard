@@ -2044,8 +2044,8 @@ const ACC_FIELDS = [
 ];
 const ACC_FIELDS_LIVE = [
     ['name', 'Account name', 'text'], ['firm', 'Broker', 'text'], ['startBalance', 'Starting balance / deposit ($)', 'number'], ['startDate', 'Start date', 'date'],
-    ['endDate', 'End date (optional)', 'date'], ['dailyLossPct', 'My daily loss limit (%, 0 = off)', 'number'], ['maxDDPct', 'My max drawdown (%, 0 = off)', 'number']
-];
+    ['endDate', 'End date (optional)', 'date']
+]; // live accounts have no prop-firm limits, so daily loss / max drawdown are not asked
 const ACC_EMPTY = { name: '', firm: '', type: 'Challenge', phase: 'Phase 1', status: 'Active', startBalance: '', startDate: todayKey(), endDate: '', dailyLossPct: 5, maxDDPct: 10, ddType: 'static', targetPct: 10, minDays: 0, consistencyPct: 0, profitSplit: 80, fee: 0, payouts: [] };
 // A LIVE account = your own money at a broker (no challenge, no firm rules). Limits below are your own optional rules (0 = off)
 const ACC_LIVE = { type: 'Live', phase: 'Live', status: 'Active', dailyLossPct: 0, maxDDPct: 0, ddType: 'static', targetPct: 0, minDays: 0, consistencyPct: 0, profitSplit: 100, fee: 0 };
@@ -2086,6 +2086,10 @@ const ensureUniqueAccountColors = (items = []) => {
     });
 };
 const isLiveAcc = (a) => !!a && a.type === 'Live';
+// Live (own money) accounts carry no daily-loss / drawdown limits; funded accounts are never cent accounts.
+const normalizeAccountForSave = (f) => (isLiveAcc(f)
+    ? { ...f, dailyLossPct: 0, maxDDPct: 0, ddType: 'static', isCent: !!f.isCent }
+    : { ...f, isCent: false });
 // live = own money at a broker; fundedLive = prop-firm account that is already funded (passed challenge / instant); challenge = evaluation phase
 const accGroup = (a) => isLiveAcc(a) ? 'live' : (a.type === 'Funded' || a.type === 'Instant' || a.phase === 'Funded') ? 'fundedLive' : 'challenge';
 const accFees = (a) => (Number(a.fee) || 0) + sumAmt(a.fees);
@@ -2134,15 +2138,26 @@ function AccountsPortfolioOverview({ accounts, tradesByAccount, activeId, onOpen
     }), [accounts, tradesByAccount]);
 
     const totals = useMemo(() => {
-        const totalStarting = summaries.reduce((sum, item) => sum + item.metrics.B0, 0);
-        const totalBalance = summaries.reduce((sum, item) => sum + item.metrics.netBalance, 0);
-        const totalPnl = summaries.reduce((sum, item) => sum + item.metrics.profit, 0);
-        const totalTrades = summaries.reduce((sum, item) => sum + item.list.length, 0);
-        const totalWins = summaries.reduce((sum, item) => sum + item.wins, 0);
+        // Challenge / evaluation accounts trade demo cash, so only Live + Funded Live count as real money.
+        const real = summaries.filter(item => accGroup(item.account) !== 'challenge');
+        const demo = summaries.filter(item => accGroup(item.account) === 'challenge');
+        const totalStarting = real.reduce((sum, item) => sum + item.metrics.B0, 0);
+        const totalBalance = real.reduce((sum, item) => sum + item.metrics.netBalance, 0);
+        const totalPnl = real.reduce((sum, item) => sum + item.metrics.profit, 0);
+        const totalTrades = real.reduce((sum, item) => sum + item.list.length, 0);
+        const totalWins = real.reduce((sum, item) => sum + item.wins, 0);
+        const demoTrades = demo.reduce((sum, item) => sum + item.list.length, 0);
+        const part = (id) => {
+            const items = real.filter(item => accGroup(item.account) === id);
+            const trades = items.reduce((n, i) => n + i.list.length, 0);
+            const wins = items.reduce((n, i) => n + i.wins, 0);
+            return { count: items.length, balance: items.reduce((n, i) => n + i.metrics.netBalance, 0), pnl: items.reduce((n, i) => n + i.metrics.profit, 0), trades, winRate: trades ? (wins / trades) * 100 : 0 };
+        };
+        const byGroup = { live: part('live'), fundedLive: part('fundedLive') };
         const statusOf = (item) => effectiveAccountStatus(item.account, item.metrics).toLowerCase();
         const alerts = summaries.filter(item => isFailedStatus(statusOf(item)) || (!item.noLimits && item.metrics.health !== 'safe')).length;
         return {
-            totalStarting, totalBalance, totalPnl, totalTrades, totalWins,
+            totalStarting, totalBalance, totalPnl, totalTrades, totalWins, demoTrades, byGroup, realCount: real.length, demoCount: demo.length,
             winRate: totalTrades ? (totalWins / totalTrades) * 100 : 0,
             alerts,
             funded: summaries.filter(item => !isLiveAcc(item.account)).length,
@@ -2172,16 +2187,30 @@ function AccountsPortfolioOverview({ accounts, tradesByAccount, activeId, onOpen
         return matchesQuery && matchesFilter;
     });
 
-    const tile = (label, value, sub, valueClass = 'text-white') => (
+    const tile = (label, value, sub, valueClass = 'text-white', split = null) => (
         <div className="acc-kpi min-w-0 rounded-2xl border border-[#293451] bg-gradient-to-br from-[#151E35] to-[#0E1426] p-4 sm:p-5">
             <div className="text-[10px] font-extrabold uppercase tracking-widest text-slate-500">{label}</div>
             <div className={`mt-2 truncate text-xl sm:text-2xl font-black tracking-tight ${valueClass}`}>{value}</div>
             <div className="mt-1 text-[11px] text-slate-500">{sub}</div>
+            {split && (
+                <div className="acc-split mt-3 grid grid-cols-2 gap-2 border-t border-white/10 pt-2.5">
+                    {split.map(part => (
+                        <div key={part.label} className="min-w-0">
+                            <div className="flex items-center gap-1.5 text-[9px] font-extrabold uppercase tracking-wider text-slate-500"><i className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: part.color }} />{part.label}</div>
+                            <div className={`mt-0.5 truncate text-[12px] font-black ${part.cls || 'text-slate-200'}`}>{part.value}</div>
+                        </div>
+                    ))}
+                </div>
+            )}
         </div>
     );
+    const LIVE_C = '#22C55E', FUNDED_C = '#6366F1';
+    const signed = (v) => `${v >= 0 ? '+' : ''}${fm(v)}`;
+    const pnlCls = (v) => (v >= 0 ? 'text-emerald-400' : 'text-rose-400');
+    const bg = totals.byGroup;
 
     return (
-        <section className="accounts-portfolio space-y-5">
+        <section className="accounts-portfolio space-y-6">
             <style>{`
                 @keyframes accRiseIn { from { opacity: 0; transform: translateY(18px) scale(.985); } to { opacity: 1; transform: translateY(0) scale(1); } }
                 @keyframes accGlow { 0%,100% { opacity:.35; transform:scale(1); } 50% { opacity:.7; transform:scale(1.08); } }
@@ -2250,7 +2279,7 @@ function AccountsPortfolioOverview({ accounts, tradesByAccount, activeId, onOpen
                 .mp-light .accounts-portfolio .acc-card [class*="bg-white/10"] { background:#e2e8f0!important; }
                 .mp-light .accounts-portfolio .acc-card .border-t { border-color:#e2e8f0!important; }
                 .mp-light .accounts-portfolio .acc-card [class*="bg-indigo-500/15"] { background:rgba(79,70,229,.09)!important;color:#4338ca!important;border-color:rgba(99,102,241,.22)!important; }
-                .mp-light .accounts-portfolio > div:has(.acc-filter) {
+                .mp-light .accounts-portfolio .acc-toolbar {
                     background:linear-gradient(110deg,#fff,#f6f8ff)!important;border-color:#e2e8f0!important;
                     box-shadow:0 10px 28px -22px rgba(30,41,59,.28)!important;
                 }
@@ -2332,6 +2361,48 @@ function AccountsPortfolioOverview({ accounts, tradesByAccount, activeId, onOpen
                     background:rgba(241,245,249,.68)!important;
                     border-color:#e7ebf3!important;
                 }
+                /* Light mode: summary row, breakdown card, toolbar and status colours */
+                .mp-light .accounts-portfolio .acc-summary h3 { color:#64748b!important; }
+                .mp-light .accounts-portfolio .acc-kpi .acc-split { border-color:#e2e8f0!important; }
+                .mp-light .accounts-portfolio .acc-kpi .acc-split .text-slate-200 { color:#172554!important; }
+                .mp-light .accounts-portfolio .acc-kpi .text-emerald-400,
+                .mp-light .accounts-portfolio .acc-card .text-emerald-400,
+                .mp-light .accounts-portfolio .acc-breakdown .text-emerald-400 { color:#059669!important; }
+                .mp-light .accounts-portfolio .acc-kpi .text-rose-400,
+                .mp-light .accounts-portfolio .acc-card .text-rose-400,
+                .mp-light .accounts-portfolio .acc-breakdown .text-rose-400 { color:#e11d48!important; }
+                .mp-light .accounts-portfolio .acc-kpi .text-amber-300,
+                .mp-light .accounts-portfolio .acc-card .text-amber-300 { color:#d97706!important; }
+                .mp-light .accounts-portfolio .acc-breakdown {
+                    background:linear-gradient(135deg,#ffffff 0%,#f6f8ff 60%,#eef6ff 100%)!important;
+                    border-color:#e2e8f0!important;
+                    box-shadow:0 14px 36px -26px rgba(30,41,59,.30),0 1px 0 #fff inset!important;
+                }
+                .mp-light .accounts-portfolio .acc-breakdown .text-white,
+                .mp-light .accounts-portfolio .acc-breakdown b.text-slate-200,
+                .mp-light .accounts-portfolio .acc-breakdown .text-slate-200 { color:#172554!important; }
+                .mp-light .accounts-portfolio .acc-breakdown .text-slate-300 { color:#334155!important; }
+                .mp-light .accounts-portfolio .acc-breakdown .text-slate-400,
+                .mp-light .accounts-portfolio .acc-breakdown .text-slate-500 { color:#64748b!important; }
+                .mp-light .accounts-portfolio .acc-breakdown .text-indigo-300 { color:#4f46e5!important; }
+                .mp-light .accounts-portfolio .acc-breakdown .text-emerald-300 { color:#047857!important; }
+                .mp-light .accounts-portfolio .acc-breakdown .text-amber-300 { color:#b45309!important; }
+                .mp-light .accounts-portfolio .acc-breakdown .acc-cash {
+                    background:#fff!important;border-color:#e2e8f0!important;box-shadow:0 8px 22px -18px rgba(30,41,59,.28);
+                }
+                .mp-light .accounts-portfolio .acc-breakdown .acc-track { background:#e2e8f0!important; }
+                .mp-light .accounts-portfolio .acc-breakdown .acc-group {
+                    background:#fff!important;border-color:#e2e8f0!important;
+                    box-shadow:0 10px 26px -22px rgba(30,41,59,.30);
+                }
+                .mp-light .accounts-portfolio .acc-breakdown .acc-group [class*="bg-white/[.03]"] { background:#f1f5f9!important; }
+                .mp-light .accounts-portfolio .acc-breakdown .acc-group button:hover { background:rgba(99,102,241,.07)!important; }
+                .mp-light .accounts-portfolio .acc-list .text-indigo-300 { color:#4338ca!important; }
+                .mp-light .accounts-portfolio .acc-list h3 { color:#172554!important; }
+                .mp-light .accounts-portfolio .acc-list p.text-slate-400 { color:#64748b!important; }
+                .mp-light .accounts-portfolio .acc-list [class*="bg-indigo-500/10"] { background:rgba(79,70,229,.08)!important;border-color:rgba(79,70,229,.22)!important; }
+                .mp-light .accounts-portfolio .acc-list .text-indigo-300.hover\\:text-indigo-200 { color:#4338ca!important; }
+                .mp-light .accounts-portfolio .acc-toolbar .text-slate-500 { color:#94a3b8!important; }
                 @media (max-width:640px) {
                     .accounts-portfolio { gap:1.15rem; }
                     .accounts-portfolio .acc-card .relative.space-y-4 { padding:17px; }
@@ -2375,15 +2446,17 @@ function AccountsPortfolioOverview({ accounts, tradesByAccount, activeId, onOpen
                 </div>
             </div>
 
-            <div className="flex flex-wrap items-end justify-between gap-3">
-                <div>
-                    <div className="flex items-center gap-2">
-                        <h3 className="text-base font-black text-white">{title}</h3>
-                        <span className="rounded-full border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-1 text-[10px] font-extrabold text-indigo-300">{accounts.length} ACCOUNTS</span>
-                    </div>
-                    <p className="mt-1 text-xs text-slate-400">{description}</p>
+            <div className="acc-summary">
+                <div className="mb-3 flex items-center justify-between gap-3">
+                    <h3 className="text-[11px] font-extrabold uppercase tracking-[.2em] text-slate-400">Portfolio summary</h3>
+                    <span className="text-[10px] text-slate-500">Updated from closed trades</span>
                 </div>
-                <div className="text-[11px] text-slate-500">Updated from closed trades</div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                    {tile('Real net balance', fm(totals.totalBalance), `Live + Funded Live · capital ${fm(totals.totalStarting)} · after withdrawals`, 'text-white', [{ label: 'Live', value: fm(bg.live.balance), color: LIVE_C }, { label: 'Funded', value: fm(bg.fundedLive.balance), color: FUNDED_C }])}
+                    {tile('Real net P&L', `${totals.totalPnl >= 0 ? '+' : ''}${fm(totals.totalPnl)}`, `${totals.totalStarting > 0 ? `${((totals.totalPnl / totals.totalStarting) * 100).toFixed(2)}% return on starting capital` : 'Add starting balances to calculate return'} · real money only`, totals.totalPnl >= 0 ? 'text-emerald-400' : 'text-rose-400', [{ label: 'Live', value: signed(bg.live.pnl), color: LIVE_C, cls: pnlCls(bg.live.pnl) }, { label: 'Funded', value: signed(bg.fundedLive.pnl), color: FUNDED_C, cls: pnlCls(bg.fundedLive.pnl) }])}
+                    {tile('Real-money trades', totals.totalTrades.toLocaleString('en-US'), `Live + Funded Live${totals.demoTrades ? ` · ${totals.demoTrades.toLocaleString('en-US')} challenge trades not counted` : ''}`, 'text-white', [{ label: 'Live', value: `${bg.live.trades.toLocaleString('en-US')} trades`, color: LIVE_C }, { label: 'Funded', value: `${bg.fundedLive.trades.toLocaleString('en-US')} trades`, color: FUNDED_C }])}
+                    {tile('Real win rate', `${totals.winRate.toFixed(1)}%`, `${totals.totalWins} wins · ${totals.totalTrades - totals.totalWins} losses`, totals.winRate >= 50 ? 'text-emerald-400' : 'text-amber-300', [{ label: 'Live', value: `${bg.live.winRate.toFixed(1)}%`, color: LIVE_C }, { label: 'Funded', value: `${bg.fundedLive.winRate.toFixed(1)}%`, color: FUNDED_C }])}
+                </div>
             </div>
 
             {(() => {
@@ -2398,43 +2471,46 @@ function AccountsPortfolioOverview({ accounts, tradesByAccount, activeId, onOpen
                     const passedN = items.filter(i => effectiveAccountStatus(i.account, i.metrics).toLowerCase() === 'passed').length;
                     return { ...g, items, failedN, passedN, net: sum(i => i.metrics.netBalance), capital: sum(i => i.metrics.B0), pnl: sum(i => i.metrics.profit), out: sum(i => i.metrics.withdrawn), fees: g.id === 'live' ? 0 : sum(i => accFees(i.account)) };
                 });
-                const grand = groups.reduce((n, g) => n + g.net, 0);
+                const grand = groups.filter(g => g.id !== 'challenge').reduce((n, g) => n + g.net, 0);
                 const liveG = groups[0];
                 const cash = (liveG.net - liveG.capital + liveG.out) + groups[1].out + groups[2].out - groups[1].fees - groups[2].fees;
                 if (!summaries.length) return null;
                 return (
-                    <div className="rounded-3xl border border-[#293451] bg-gradient-to-br from-[#151E35] via-[#10182C] to-[#0B1222] p-5 sm:p-6 space-y-5 acc-enter">
-                        <div className="flex flex-wrap items-end justify-between gap-4">
-                            <div>
-                                <div className="text-[10px] font-extrabold uppercase tracking-[.2em] text-indigo-300">Net assets dashboard</div>
-                                <div className="mt-2 text-3xl sm:text-4xl font-black text-white">{fm(grand)}</div>
-                                <div className="mt-1 text-[11px] text-slate-400">Net balance across all {summaries.length} accounts (deposits + trading P/L − withdrawals / payouts)</div>
+                    <div className="acc-breakdown rounded-3xl border border-[#293451] bg-gradient-to-br from-[#151E35] via-[#10182C] to-[#0B1222] p-5 sm:p-6 space-y-5 acc-enter">
+                        <div className="flex flex-wrap items-stretch justify-between gap-4">
+                            <div className="min-w-0 flex-1">
+                                <div className="text-[10px] font-extrabold uppercase tracking-[.2em] text-indigo-300">Portfolio breakdown</div>
+                                <div className="mt-1.5 text-lg font-black text-white sm:text-xl">Where your money sits</div>
+                                <div className="mt-1 max-w-xl text-[11px] leading-relaxed text-slate-400">Real-money balance across Live and Funded Live accounts (deposits + trading P/L − withdrawals / payouts). Total <b className="text-slate-200">{fm(grand)}</b>. Challenge accounts use demo cash, so their profit / loss is not counted.</div>
                             </div>
-                            <div className="text-right">
+                            <div className="acc-cash rounded-2xl border border-white/10 bg-white/[0.03] px-4 py-3 sm:min-w-[270px]">
                                 <div className="text-[10px] font-extrabold uppercase tracking-widest text-slate-500">Your real cash result</div>
-                                <div className={`text-2xl font-black ${cash >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{cash >= 0 ? '+' : ''}{fm(cash)}</div>
-                                <div className="text-[10px] text-slate-500 max-w-[260px]">Live profit + withdrawals + payouts received − challenge / account fees. Funded-account balances belong to the firm, so only payouts count.</div>
+                                <div className={`mt-1 text-2xl font-black ${cash >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{cash >= 0 ? '+' : ''}{fm(cash)}</div>
+                                <div className="mt-1 text-[10px] leading-relaxed text-slate-500">Live profit + withdrawals + payouts − challenge / account fees. Funded balances belong to the firm, so only payouts count.</div>
                             </div>
                         </div>
                         {grand > 0 && (
                             <div>
-                                <div className="flex h-3 overflow-hidden rounded-full bg-white/5">
-                                    {groups.filter(g => g.net > 0).map(g => <div key={g.id} title={`${g.title} ${fm(g.net)}`} style={{ width: `${(g.net / grand) * 100}%`, background: g.color }} />)}
+                                <div className="acc-track flex h-3 overflow-hidden rounded-full bg-white/5">
+                                    {groups.filter(g => g.id !== 'challenge' && g.net > 0).map(g => <div key={g.id} title={`${g.title} ${fm(g.net)}`} style={{ width: `${(g.net / grand) * 100}%`, background: g.color }} />)}
                                 </div>
                                 <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-[11px] text-slate-400">
-                                    {groups.map(g => <span key={g.id}><i className="inline-block h-2 w-2 rounded-full mr-1.5" style={{ background: g.color }} />{g.title} {grand > 0 ? `${Math.max(0, (g.net / grand) * 100).toFixed(0)}%` : ''}</span>)}
+                                    {groups.map(g => g.id === 'challenge'
+                                        ? <span key={g.id} className="opacity-70"><i className="inline-block h-2 w-2 rounded-full mr-1.5" style={{ background: g.color }} />{g.title} · demo cash, not counted</span>
+                                        : <span key={g.id}><i className="inline-block h-2 w-2 rounded-full mr-1.5" style={{ background: g.color }} />{g.title} {grand > 0 ? `${Math.max(0, (g.net / grand) * 100).toFixed(0)}%` : ''}</span>)}
                                 </div>
                             </div>
                         )}
                         <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
                             {groups.map(g => (
-                                <div key={g.id} className="rounded-2xl border border-[#293451] bg-[#0E1426] p-4" style={{ borderTop: `3px solid ${g.color}` }}>
+                                <div key={g.id} className="acc-group rounded-2xl border border-[#293451] bg-[#0E1426] p-4" style={{ borderTop: `3px solid ${g.color}` }}>
                                     <div className="flex items-start justify-between gap-2">
                                         <div><div className="text-sm font-black text-white">{g.title}</div><div className="text-[10px] text-slate-500 mt-0.5">{g.sub}</div></div>
                                         <span className="rounded-full px-2.5 py-1 text-[10px] font-extrabold" style={{ background: `${g.color}22`, color: g.color }}>{g.items.length}</span>
                                     </div>
+                                    {g.id === 'challenge' && <div className="mt-2 inline-block rounded-md border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[10px] font-extrabold text-amber-300">DEMO CASH · NOT COUNTED IN REAL TOTALS</div>}
                                     <div className={`mt-3 text-2xl font-black ${g.net >= 0 ? 'text-white' : 'text-rose-400'}`}>{fm(g.net)}</div>
-                                    <div className="text-[10px] uppercase tracking-widest font-bold text-slate-500">Net balance</div>
+                                    <div className="text-[10px] uppercase tracking-widest font-bold text-slate-500">{g.id === 'challenge' ? 'Demo balance' : 'Net balance'}</div>
                                     <div className="mt-3 grid grid-cols-2 gap-2 text-[11px]">
                                         <div className="rounded-lg bg-white/[.03] p-2"><div className="text-slate-500">{g.id === 'live' ? 'Deposited' : 'Account size'}</div><b className="text-slate-200">{fm(g.capital)}</b></div>
                                         <div className="rounded-lg bg-white/[.03] p-2"><div className="text-slate-500">Trading P/L</div><b className={g.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}>{g.pnl >= 0 ? '+' : ''}{fm(g.pnl)}</b></div>
@@ -2460,138 +2536,143 @@ function AccountsPortfolioOverview({ accounts, tradesByAccount, activeId, onOpen
                 );
             })()}
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-                {tile('Combined net balance', fm(totals.totalBalance), `Capital deposited ${fm(totals.totalStarting)} · after withdrawals`)}
-                {tile('Total net P&L', `${totals.totalPnl >= 0 ? '+' : ''}${fm(totals.totalPnl)}`, `${totals.totalStarting > 0 ? `${((totals.totalPnl / totals.totalStarting) * 100).toFixed(2)}% return on starting capital` : 'Add starting balances to calculate return'}`, totals.totalPnl >= 0 ? 'text-emerald-400' : 'text-rose-400')}
-                {tile('Closed trades', totals.totalTrades.toLocaleString('en-US'), `${totals.active} active · ${totals.breached} failed/wash · ${totals.funded} funded · ${totals.live} live`)}
-                {tile('Combined win rate', `${totals.winRate.toFixed(1)}%`, `${totals.totalWins} wins · ${totals.totalTrades - totals.totalWins} losses`, totals.winRate >= 50 ? 'text-emerald-400' : 'text-amber-300')}
-            </div>
-
-            <div className="flex flex-col gap-3 rounded-2xl border border-[#293451] bg-gradient-to-r from-[#121B31] to-[#0E1426] p-3 shadow-lg shadow-black/10 sm:flex-row sm:items-center sm:justify-between acc-enter">
-                <div className="flex flex-wrap gap-1.5">
-                    {filterOptions.map(option => (
-                        <button key={option.id} type="button" onClick={() => setFilter(option.id)}
-                            className={`acc-filter rounded-xl px-3 py-2 text-[11px] font-bold transition ${filter === option.id ? 'bg-indigo-500/20 text-indigo-300 ring-1 ring-inset ring-indigo-500/40' : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'}`}>
-                            {option.label}<span className="ml-1.5 opacity-60">{option.count}</span>
-                        </button>
-                    ))}
+            <div className="acc-list space-y-4">
+                <div className="flex flex-wrap items-end justify-between gap-3">
+                    <div>
+                        <div className="flex items-center gap-2">
+                            <h3 className="text-base font-black text-white">{title}</h3>
+                            <span className="rounded-full border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-1 text-[10px] font-extrabold text-indigo-300">{visible.length === accounts.length ? `${accounts.length} ACCOUNTS` : `${visible.length} OF ${accounts.length}`}</span>
+                        </div>
+                        <p className="mt-1 text-xs text-slate-400">{description}</p>
+                    </div>
                 </div>
-                <label className="relative block w-full sm:max-w-[260px]">
-                    <Ico n="search" className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
-                    <input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search account or firm…"
-                        className="acc-search w-full rounded-xl border border-[#2A3653] bg-[#141B30] py-2.5 pl-9 pr-3 text-xs font-semibold text-slate-200 outline-none transition placeholder:text-slate-500 focus:border-indigo-400/70" />
-                </label>
-            </div>
+                <div className="acc-toolbar flex flex-col gap-3 rounded-2xl border border-[#293451] bg-gradient-to-r from-[#121B31] to-[#0E1426] p-3 shadow-lg shadow-black/10 sm:flex-row sm:items-center sm:justify-between acc-enter">
+                    <div className="flex flex-wrap gap-1.5">
+                        {filterOptions.map(option => (
+                            <button key={option.id} type="button" onClick={() => setFilter(option.id)}
+                                className={`acc-filter rounded-xl px-3 py-2 text-[11px] font-bold transition ${filter === option.id ? 'bg-indigo-500/20 text-indigo-300 ring-1 ring-inset ring-indigo-500/40' : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'}`}>
+                                {option.label}<span className="ml-1.5 opacity-60">{option.count}</span>
+                            </button>
+                        ))}
+                    </div>
+                    <label className="relative block w-full sm:max-w-[260px]">
+                        <Ico n="search" className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
+                        <input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search account or firm…"
+                            className="acc-search w-full rounded-xl border border-[#2A3653] bg-[#141B30] py-2.5 pl-9 pr-3 text-xs font-semibold text-slate-200 outline-none transition placeholder:text-slate-500 focus:border-indigo-400/70" />
+                    </label>
+                </div>
 
-            {visible.length > 0 ? (
-                <div className="grid grid-cols-1 gap-4 xl:grid-cols-2 2xl:grid-cols-3">
-                    {visible.map(({ account: a, list, metrics: m, wins, losses, winRate, returnPct, noLimits, health }) => {
-                        const accountNumber = accounts.findIndex(item => item.id === a.id) + 1;
-                        const isSelected = a.id === activeId;
-                        const status = effectiveAccountStatus(a, m);
-                        const statusColor = isFailedStatus(status) ? '#F43F5E' : status.toLowerCase() === 'passed' ? '#22C55E' : status.toLowerCase() === 'closed' ? '#94A3B8' : '#60A5FA';
-                        const dailyPct = m.dailyLimit > 0 ? Math.max(0, Math.min(100, m.dailyRatio * 100)) : 0;
-                        const ddPct = m.dd > 0 ? Math.max(0, Math.min(100, m.ddRatio * 100)) : 0;
-                        return (
-                            <article key={a.id} role="button" tabIndex={0} onClick={() => onOpenAccount(a.id)} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onOpenAccount(a.id); } }} style={{ animationDelay: `${Math.min(accounts.findIndex(item => item.id === a.id) * 75, 525)}ms`, '--account-accent': a.color || '#6366F1' }} className={`acc-card acc-enter group relative cursor-pointer overflow-hidden rounded-[22px] border bg-gradient-to-br from-[#121B30] via-[#0E1629] to-[#0B1222] focus:outline-none ${isSelected ? 'border-indigo-400/80 shadow-[0_0_0_1px_rgba(99,102,241,0.18),0_18px_50px_rgba(79,70,229,.10)]' : 'border-[#293451]'}`}>
-                                <div className="absolute inset-x-0 top-0 h-[3px]" style={{ background: `linear-gradient(90deg, ${a.color || '#6366F1'}, transparent 90%)` }} />
-                                <div className="pointer-events-none absolute -right-16 -top-20 h-44 w-44 rounded-full opacity-[0.07] blur-3xl transition-opacity duration-500 group-hover:opacity-20" style={{ background: a.color || '#6366F1' }} />
-                                <div className="relative space-y-4 p-5">
-                                    <div className="flex items-start justify-between gap-3">
-                                        <div className="flex min-w-0 items-center gap-3">
-                                            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border text-sm font-black shadow-lg transition-transform duration-300 group-hover:scale-110 group-hover:rotate-3" style={{ borderColor: `${a.color || '#6366F1'}55`, background: `${a.color || '#6366F1'}18`, color: a.color || '#A5B4FC' }}>
-                                                {accountNumber}
+                {visible.length > 0 ? (
+                    <div className="grid grid-cols-1 gap-4 xl:grid-cols-2 2xl:grid-cols-3">
+                        {visible.map(({ account: a, list, metrics: m, wins, losses, winRate, returnPct, noLimits, health }) => {
+                            const accountNumber = accounts.findIndex(item => item.id === a.id) + 1;
+                            const isSelected = a.id === activeId;
+                            const status = effectiveAccountStatus(a, m);
+                            const statusColor = isFailedStatus(status) ? '#F43F5E' : status.toLowerCase() === 'passed' ? '#22C55E' : status.toLowerCase() === 'closed' ? '#94A3B8' : '#60A5FA';
+                            const dailyPct = m.dailyLimit > 0 ? Math.max(0, Math.min(100, m.dailyRatio * 100)) : 0;
+                            const ddPct = m.dd > 0 ? Math.max(0, Math.min(100, m.ddRatio * 100)) : 0;
+                            return (
+                                <article key={a.id} role="button" tabIndex={0} onClick={() => onOpenAccount(a.id)} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onOpenAccount(a.id); } }} style={{ animationDelay: `${Math.min(accounts.findIndex(item => item.id === a.id) * 75, 525)}ms`, '--account-accent': a.color || '#6366F1' }} className={`acc-card acc-enter group relative cursor-pointer overflow-hidden rounded-[22px] border bg-gradient-to-br from-[#121B30] via-[#0E1629] to-[#0B1222] focus:outline-none ${isSelected ? 'border-indigo-400/80 shadow-[0_0_0_1px_rgba(99,102,241,0.18),0_18px_50px_rgba(79,70,229,.10)]' : 'border-[#293451]'}`}>
+                                    <div className="absolute inset-x-0 top-0 h-[3px]" style={{ background: `linear-gradient(90deg, ${a.color || '#6366F1'}, transparent 90%)` }} />
+                                    <div className="pointer-events-none absolute -right-16 -top-20 h-44 w-44 rounded-full opacity-[0.07] blur-3xl transition-opacity duration-500 group-hover:opacity-20" style={{ background: a.color || '#6366F1' }} />
+                                    <div className="relative space-y-4 p-5">
+                                        <div className="flex items-start justify-between gap-3">
+                                            <div className="flex min-w-0 items-center gap-3">
+                                                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border text-sm font-black shadow-lg transition-transform duration-300 group-hover:scale-110 group-hover:rotate-3" style={{ borderColor: `${a.color || '#6366F1'}55`, background: `${a.color || '#6366F1'}18`, color: a.color || '#A5B4FC' }}>
+                                                    {accountNumber}
+                                                </div>
+                                                <div className="min-w-0">
+                                                    <div className="flex items-center gap-2 min-w-0"><h4 className="truncate text-sm font-black text-white">{a.name}</h4><span className="shrink-0 rounded-md border border-white/10 px-1.5 py-0.5 text-[9px] font-extrabold tracking-wide text-slate-500">ACCOUNT {accountNumber}</span></div>
+                                                    <p className="mt-0.5 truncate text-[11px] text-slate-500">{a.firm || (isLiveAcc(a) ? 'Broker not set' : 'Prop firm not set')} · {isLiveAcc(a) ? 'Live account' : `${a.type || 'Funded'}${a.phase ? ` · ${a.phase}` : ''}`}</p>
+                                                </div>
                                             </div>
-                                            <div className="min-w-0">
-                                                <div className="flex items-center gap-2 min-w-0"><h4 className="truncate text-sm font-black text-white">{a.name}</h4><span className="shrink-0 rounded-md border border-white/10 px-1.5 py-0.5 text-[9px] font-extrabold tracking-wide text-slate-500">ACCOUNT {accountNumber}</span></div>
-                                                <p className="mt-0.5 truncate text-[11px] text-slate-500">{a.firm || (isLiveAcc(a) ? 'Broker not set' : 'Prop firm not set')} · {isLiveAcc(a) ? 'Live account' : `${a.type || 'Funded'}${a.phase ? ` · ${a.phase}` : ''}`}</p>
+                                            <div className="flex shrink-0 flex-col items-end gap-1.5">
+                                                <span className="rounded-full px-2.5 py-1 text-[9px] font-extrabold uppercase tracking-wider" style={{ color: statusColor, background: `${statusColor}18`, border: `1px solid ${statusColor}44` }}>{status}</span>
+                                                <span className="text-[10px] font-bold" style={{ color: health.color }}>{health.label}</span>
                                             </div>
                                         </div>
-                                        <div className="flex shrink-0 flex-col items-end gap-1.5">
-                                            <span className="rounded-full px-2.5 py-1 text-[9px] font-extrabold uppercase tracking-wider" style={{ color: statusColor, background: `${statusColor}18`, border: `1px solid ${statusColor}44` }}>{status}</span>
-                                            <span className="text-[10px] font-bold" style={{ color: health.color }}>{health.label}</span>
-                                        </div>
-                                    </div>
 
-                                    <div className="relative overflow-hidden rounded-2xl border border-white/[0.08] bg-gradient-to-br from-[#1A2540]/90 to-[#10182B]/90 p-4 shadow-inner">
-                                        <div className="flex items-end justify-between gap-3">
-                                            <div className="min-w-0">
-                                                <div className="text-[10px] font-extrabold uppercase tracking-widest text-slate-500">Tracked balance</div>
-                                                <div className="mt-1 truncate text-2xl font-black tracking-tight text-white">{fm(m.bal)}</div>
-                                            </div>
-                                            <div className="text-right">
-                                                <div className={`text-sm font-black ${m.profit >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{m.profit >= 0 ? '+' : ''}{fm(m.profit)}</div>
-                                                <div className={`mt-0.5 text-[10px] font-bold ${returnPct >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{returnPct >= 0 ? '+' : ''}{returnPct.toFixed(2)}% return</div>
+                                        <div className="relative overflow-hidden rounded-2xl border border-white/[0.08] bg-gradient-to-br from-[#1A2540]/90 to-[#10182B]/90 p-4 shadow-inner">
+                                            <div className="flex items-end justify-between gap-3">
+                                                <div className="min-w-0">
+                                                    <div className="text-[10px] font-extrabold uppercase tracking-widest text-slate-500">Tracked balance</div>
+                                                    <div className="mt-1 truncate text-2xl font-black tracking-tight text-white">{fm(m.bal)}</div>
+                                                </div>
+                                                <div className="text-right">
+                                                    <div className={`text-sm font-black ${m.profit >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{m.profit >= 0 ? '+' : ''}{fm(m.profit)}</div>
+                                                    <div className={`mt-0.5 text-[10px] font-bold ${returnPct >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{returnPct >= 0 ? '+' : ''}{returnPct.toFixed(2)}% return</div>
+                                                </div>
                                             </div>
                                         </div>
-                                    </div>
 
-                                    <div className="grid grid-cols-2 gap-3">
-                                        <div className="rounded-xl border border-[#232C45] bg-[#141B30]/50 p-3">
-                                            <div className="text-[9px] font-extrabold uppercase tracking-widest text-slate-500">Starting balance</div>
-                                            <div className="mt-1 text-sm font-black text-slate-200">{fm(m.B0)}</div>
+                                        <div className="grid grid-cols-2 gap-3">
+                                            <div className="rounded-xl border border-[#232C45] bg-[#141B30]/50 p-3">
+                                                <div className="text-[9px] font-extrabold uppercase tracking-widest text-slate-500">Starting balance</div>
+                                                <div className="mt-1 text-sm font-black text-slate-200">{fm(m.B0)}</div>
+                                            </div>
+                                            <div className="rounded-xl border border-[#232C45] bg-[#141B30]/50 p-3">
+                                                <div className="text-[9px] font-extrabold uppercase tracking-widest text-slate-500">Trades · win rate</div>
+                                                <div className="mt-1 text-sm font-black text-slate-200">{list.length} <span className="text-slate-500">·</span> <span className={winRate >= 50 ? 'text-emerald-400' : 'text-amber-300'}>{winRate.toFixed(1)}%</span></div>
+                                                <div className="mt-0.5 text-[10px] text-slate-500">{wins} wins · {losses} losses</div>
+                                            </div>
+                                            <div className="rounded-xl border border-[#232C45] bg-[#141B30]/50 p-3">
+                                                <div className="text-[9px] font-extrabold uppercase tracking-widest text-slate-500">Today's P&L</div>
+                                                <div className={`mt-1 text-sm font-black ${m.todayPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{m.todayPnl >= 0 ? '+' : ''}{fm(m.todayPnl)}</div>
+                                            </div>
+                                            <div className="rounded-xl border border-[#232C45] bg-[#141B30]/50 p-3">
+                                                <div className="text-[9px] font-extrabold uppercase tracking-widest text-slate-500">Peak balance</div>
+                                                <div className="mt-1 text-sm font-black text-slate-200">{fm(m.peak)}</div>
+                                            </div>
                                         </div>
-                                        <div className="rounded-xl border border-[#232C45] bg-[#141B30]/50 p-3">
-                                            <div className="text-[9px] font-extrabold uppercase tracking-widest text-slate-500">Trades · win rate</div>
-                                            <div className="mt-1 text-sm font-black text-slate-200">{list.length} <span className="text-slate-500">·</span> <span className={winRate >= 50 ? 'text-emerald-400' : 'text-amber-300'}>{winRate.toFixed(1)}%</span></div>
-                                            <div className="mt-0.5 text-[10px] text-slate-500">{wins} wins · {losses} losses</div>
-                                        </div>
-                                        <div className="rounded-xl border border-[#232C45] bg-[#141B30]/50 p-3">
-                                            <div className="text-[9px] font-extrabold uppercase tracking-widest text-slate-500">Today's P&L</div>
-                                            <div className={`mt-1 text-sm font-black ${m.todayPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{m.todayPnl >= 0 ? '+' : ''}{fm(m.todayPnl)}</div>
-                                        </div>
-                                        <div className="rounded-xl border border-[#232C45] bg-[#141B30]/50 p-3">
-                                            <div className="text-[9px] font-extrabold uppercase tracking-widest text-slate-500">Peak balance</div>
-                                            <div className="mt-1 text-sm font-black text-slate-200">{fm(m.peak)}</div>
-                                        </div>
-                                    </div>
 
-                                    <div className="space-y-3">
-                                        <div>
-                                            <div className="mb-1.5 flex items-center justify-between gap-2 text-[10px]">
-                                                <span className="font-bold text-slate-400">Daily loss limit</span>
-                                                <span className="font-extrabold text-slate-300">{m.dailyLimit > 0 ? `${dailyPct.toFixed(0)}% used` : 'Not set'}</span>
-                                            </div>
-                                            <div className="h-1.5 overflow-hidden rounded-full bg-white/10"><div className="acc-progress h-full rounded-full transition-all" style={{ width: `${dailyPct}%`, background: dailyPct >= 75 ? '#F43F5E' : dailyPct >= 50 ? '#F59E0B' : '#22C55E' }} /></div>
-                                            <div className="mt-1 text-[10px] text-slate-500">{m.dailyLimit > 0 ? `${fm(Math.max(0, m.dailyLeft))} remaining today` : 'No daily cap configured'}</div>
-                                        </div>
-                                        <div>
-                                            <div className="mb-1.5 flex items-center justify-between gap-2 text-[10px]">
-                                                <span className="font-bold text-slate-400">Maximum drawdown</span>
-                                                <span className="font-extrabold text-slate-300">{m.dd > 0 ? `${ddPct.toFixed(0)}% used` : 'Not set'}</span>
-                                            </div>
-                                            <div className="h-1.5 overflow-hidden rounded-full bg-white/10"><div className="acc-progress h-full rounded-full transition-all" style={{ width: `${ddPct}%`, background: ddPct >= 75 ? '#F43F5E' : ddPct >= 50 ? '#F59E0B' : '#22C55E' }} /></div>
-                                            <div className="mt-1 text-[10px] text-slate-500">{m.dd > 0 ? `${fm(Math.max(0, m.ddLeft))} remaining above the floor` : 'No drawdown cap configured'}</div>
-                                        </div>
-                                        {m.target > 0 && (
+                                        <div className="space-y-3">
                                             <div>
                                                 <div className="mb-1.5 flex items-center justify-between gap-2 text-[10px]">
-                                                    <span className="font-bold text-slate-400">Profit target</span>
-                                                    <span className="font-extrabold text-slate-300">{m.targetProgress.toFixed(0)}%</span>
+                                                    <span className="font-bold text-slate-400">Daily loss limit</span>
+                                                    <span className="font-extrabold text-slate-300">{m.dailyLimit > 0 ? `${dailyPct.toFixed(0)}% used` : 'Not set'}</span>
                                                 </div>
-                                                <div className="h-1.5 overflow-hidden rounded-full bg-white/10"><div className="acc-progress h-full rounded-full bg-gradient-to-r from-indigo-500 to-cyan-400 transition-all" style={{ width: `${m.targetProgress}%` }} /></div>
+                                                <div className="h-1.5 overflow-hidden rounded-full bg-white/10"><div className="acc-progress h-full rounded-full transition-all" style={{ width: `${dailyPct}%`, background: dailyPct >= 75 ? '#F43F5E' : dailyPct >= 50 ? '#F59E0B' : '#22C55E' }} /></div>
+                                                <div className="mt-1 text-[10px] text-slate-500">{m.dailyLimit > 0 ? `${fm(Math.max(0, m.dailyLeft))} remaining today` : 'No daily cap configured'}</div>
                                             </div>
-                                        )}
-                                    </div>
+                                            <div>
+                                                <div className="mb-1.5 flex items-center justify-between gap-2 text-[10px]">
+                                                    <span className="font-bold text-slate-400">Maximum drawdown</span>
+                                                    <span className="font-extrabold text-slate-300">{m.dd > 0 ? `${ddPct.toFixed(0)}% used` : 'Not set'}</span>
+                                                </div>
+                                                <div className="h-1.5 overflow-hidden rounded-full bg-white/10"><div className="acc-progress h-full rounded-full transition-all" style={{ width: `${ddPct}%`, background: ddPct >= 75 ? '#F43F5E' : ddPct >= 50 ? '#F59E0B' : '#22C55E' }} /></div>
+                                                <div className="mt-1 text-[10px] text-slate-500">{m.dd > 0 ? `${fm(Math.max(0, m.ddLeft))} remaining above the floor` : 'No drawdown cap configured'}</div>
+                                            </div>
+                                            {m.target > 0 && (
+                                                <div>
+                                                    <div className="mb-1.5 flex items-center justify-between gap-2 text-[10px]">
+                                                        <span className="font-bold text-slate-400">Profit target</span>
+                                                        <span className="font-extrabold text-slate-300">{m.targetProgress.toFixed(0)}%</span>
+                                                    </div>
+                                                    <div className="h-1.5 overflow-hidden rounded-full bg-white/10"><div className="acc-progress h-full rounded-full bg-gradient-to-r from-indigo-500 to-cyan-400 transition-all" style={{ width: `${m.targetProgress}%` }} /></div>
+                                                </div>
+                                            )}
+                                        </div>
 
-                                    <div className="flex items-center justify-between gap-3 border-t border-[#232C45] pt-3">
-                                        <span className="text-[10px] text-slate-500">{m.days} trading days · Since {a.startDate || 'date not set'}</span>
-                                        <span className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-indigo-400/20 bg-indigo-500/15 px-3 py-2 text-[11px] font-extrabold text-indigo-200 transition-all duration-300 group-hover:border-indigo-300/50 group-hover:bg-indigo-500/25">
-                                            {actionLabel} <Ico n="right" className="h-3.5 w-3.5" />
-                                        </span>
+                                        <div className="flex items-center justify-between gap-3 border-t border-[#232C45] pt-3">
+                                            <span className="text-[10px] text-slate-500">{m.days} trading days · Since {a.startDate || 'date not set'}</span>
+                                            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-indigo-400/20 bg-indigo-500/15 px-3 py-2 text-[11px] font-extrabold text-indigo-200 transition-all duration-300 group-hover:border-indigo-300/50 group-hover:bg-indigo-500/25">
+                                                {actionLabel} <Ico n="right" className="h-3.5 w-3.5" />
+                                            </span>
+                                        </div>
                                     </div>
-                                </div>
-                            </article>
-                        );
-                    })}
-                </div>
-            ) : (
-                <div className="rounded-2xl border border-dashed border-[#334155] bg-[#0E1426]/60 px-5 py-10 text-center">
-                    <div className="text-sm font-bold text-slate-200">No matching accounts</div>
-                    <p className="mt-1 text-xs text-slate-500">Try another filter or search term.</p>
-                    <button type="button" onClick={() => { setFilter('all'); setQuery(''); }} className="mt-3 text-xs font-bold text-indigo-300 hover:text-indigo-200">Clear filters</button>
-                </div>
-            )}
+                                </article>
+                            );
+                        })}
+                    </div>
+                ) : (
+                    <div className="rounded-2xl border border-dashed border-[#334155] bg-[#0E1426]/60 px-5 py-10 text-center">
+                        <div className="text-sm font-bold text-slate-200">No matching accounts</div>
+                        <p className="mt-1 text-xs text-slate-500">Try another filter or search term.</p>
+                        <button type="button" onClick={() => { setFilter('all'); setQuery(''); }} className="mt-3 text-xs font-bold text-indigo-300 hover:text-indigo-200">Clear filters</button>
+                    </div>
+                )}
+
+            </div>
 
             <p className="text-[10px] leading-relaxed text-slate-500">Balance and risk figures are estimates based on starting balance plus saved closed-trade P&L. Floating P&L, broker fees and unrecorded adjustments are not included; payouts and withdrawals are tracked separately. Always verify official balances and limits with your broker or prop firm.</p>
         </section>
@@ -2611,8 +2692,8 @@ function AccountCreateModal({ onClose, onSave }) {
         const keepBalance = form.startBalance;
         const keepStartDate = form.startDate;
         setForm(key === 'live'
-            ? { ...ACC_EMPTY, ...ACC_LIVE, name: keepName, firm: keepFirm, startBalance: keepBalance, startDate: keepStartDate }
-            : { ...ACC_EMPTY, name: keepName, firm: keepFirm, startBalance: keepBalance, startDate: keepStartDate });
+            ? { ...ACC_EMPTY, ...ACC_LIVE, isCent: false, name: keepName, firm: keepFirm, startBalance: keepBalance, startDate: keepStartDate }
+            : { ...ACC_EMPTY, isCent: false, name: keepName, firm: keepFirm, startBalance: keepBalance, startDate: keepStartDate });
     };
 
     const submit = async (event) => {
@@ -2621,7 +2702,7 @@ function AccountCreateModal({ onClose, onSave }) {
         if (!(Number(form.startBalance) > 0)) { setError('Starting balance must be greater than zero.'); return; }
         setSaving(true); setError('');
         try {
-            const ok = await onSave({ ...form, name: String(form.name).trim(), startBalance: Number(form.startBalance) });
+            const ok = await onSave(normalizeAccountForSave({ ...form, name: String(form.name).trim(), startBalance: Number(form.startBalance) }));
             if (ok) onClose();
             else setError('The account could not be saved. Please check the server message and try again.');
         } catch (e) {
@@ -2632,7 +2713,7 @@ function AccountCreateModal({ onClose, onSave }) {
     };
 
     const selects = live
-        ? [['ddType', 'Drawdown type', ['static', 'trailing']], ['status', 'Status', ['Active', 'Closed', 'Wash']]]
+        ? [['status', 'Status', ['Active', 'Closed', 'Wash']]]
         : [['type', 'Account type', ['Challenge', 'Instant', 'Funded']], ['phase', 'Phase', ['Phase 1', 'Phase 2', 'Funded']], ['ddType', 'Drawdown type', ['static', 'trailing', 'locked']], ['status', 'Status', ['Active', 'Passed', 'Failed']]];
 
     return (
@@ -2663,10 +2744,20 @@ function AccountCreateModal({ onClose, onSave }) {
                     </div>
 
                     <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2 lg:grid-cols-4">
+                        {live && (
+                            <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-[#26324E] bg-[#141B30] p-3 sm:col-span-2 lg:col-span-4">
+                                <input type="checkbox" checked={!!form.isCent} onChange={e => setForm(current => ({ ...current, isCent: e.target.checked }))} className="mt-0.5" />
+                                <span>
+                                    <span className="block font-bold text-slate-200">Cent account (e.g. Exness USC)</span>
+                                    <span className="mt-0.5 block text-[11px] text-slate-400">Enter the starting balance, deposits, withdrawals and each trade's profit / loss in <b>cents (USC)</b> exactly as MT5 shows them. MintPip converts everything to USD (100 USC = $1) for balances, reports and analytics.</span>
+                                </span>
+                            </label>
+                        )}
                         {(live ? ACC_FIELDS_LIVE : ACC_FIELDS).map(([key, label, type]) => (
                             <label key={key} className="block">
-                                <span className="mb-1 block font-bold text-slate-400">{label}</span>
+                                <span className="mb-1 block font-bold text-slate-400">{live && form.isCent && key === 'startBalance' ? 'Starting balance / deposit (USC cents)' : label}</span>
                                 <input type={type} value={form[key] ?? ''} onChange={e => setForm(current => ({ ...current, [key]: e.target.value }))} className={accInput} />
+                                {live && form.isCent && key === 'startBalance' && Number(form.startBalance) > 0 && <span className="mt-1 block text-[11px] text-emerald-400">= {fm(Number(form.startBalance) / 100)} USD</span>}
                             </label>
                         ))}
                         {selects.map(([key, label, options]) => (
@@ -2704,7 +2795,7 @@ function AccountsPanel({ accounts, onSave, onDelete, onSelect, onOpenAccount, ac
 
     const save = async () => {
         if (!form.name.trim() || !(Number(form.startBalance) > 0)) { alert('Please enter an account name and a starting balance.'); return; }
-        await onSave(form);
+        await onSave(normalizeAccountForSave(form));
         setForm(null);
     };
     const remove = async () => {
@@ -2778,7 +2869,7 @@ function AccountsPanel({ accounts, onSave, onDelete, onSelect, onOpenAccount, ac
                                 </label>
                             ))}
                             {(isLiveAcc(form)
-                                ? [['ddType', 'Drawdown type', ['static', 'trailing']], ['status', 'Status', isFailedStatus(form.status) ? ['Wash'] : ['Active', 'Closed', 'Wash']]]
+                                ? [['status', 'Status', isFailedStatus(form.status) ? ['Wash'] : ['Active', 'Closed', 'Wash']]]
                                 : [['type', 'Account type', ['Challenge', 'Instant', 'Funded']], ['phase', 'Phase', ['Phase 1', 'Phase 2', 'Funded']], ['ddType', 'Drawdown type', ['static', 'trailing', 'locked']], ['status', 'Status', isFailedStatus(form.status) ? ['Failed', 'Active'] : ['Active', 'Passed', 'Failed']]]
                             ).map(([k, label, opts]) => (
                                 <label key={k} className="block"><span className="block font-bold mb-1 text-slate-400">{label}{k === 'ddType' ? ' (locked = trails, stops at start balance)' : ''}</span>

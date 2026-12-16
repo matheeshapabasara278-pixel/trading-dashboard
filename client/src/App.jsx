@@ -542,7 +542,7 @@ const { EdgeLab, TagPicker, ChecklistGate, RevengeBanner, revengeInfo, tradesToC
     };
     function Calculator({ acc, risk, isDark }) {
         const [pair, setPair] = useState('EURUSD');
-        const [balance, setBalance] = useState(String(acc && acc.startBalance ? acc.startBalance : (risk && risk.startBal) || ''));
+        const [balance, setBalance] = useState(String(acc && acc.startBalance ? acc.startBalance * centK(acc) : (risk && risk.startBal) || ''));
         const [riskPct, setRiskPct] = useState(String(risk && risk.riskPct ? risk.riskPct : 1));
         const [sl, setSl] = useState('');
         const [price, setPrice] = useState('150');
@@ -1958,12 +1958,29 @@ const HEALTH = {
     danger: { label: 'Danger', color: '#F97316' }, breach: { label: 'Breach risk', color: '#F43F5E' }
 };
 
+// Cent accounts (e.g. Exness USC): balances and trade P/L are entered in cents, 100 cents = 1 USD. Everything is shown in USD.
+const centK = (acc) => (acc && acc.isCent ? 0.01 : 1);
+const sumAmt = (list) => (Array.isArray(list) ? list : []).reduce((n, x) => n + (Number(x && x.amount) || 0), 0);
+const isFailedStatus = (st) => ['breached', 'failed', 'wash'].includes(String(st || '').toLowerCase());
+// Funded account that hits its limits = "Failed"; live account that is wiped out / hits its own max drawdown = "Wash".
+const failLabelFor = (acc) => (acc && acc.type === 'Live' ? 'Wash' : 'Failed');
+
 function computeAccount(acc, allTrades) {
-    const B0 = Number(acc.startBalance) || 0;
+    const live = !!acc && acc.type === 'Live';
+    const k = centK(acc);
+    const startBal = (Number(acc.startBalance) || 0) * k;
+    const deposits = live ? sumAmt(acc.deposits) * k : 0;
+    const withdrawn = sumAmt(acc.payouts) * k;
+    const B0 = startBal + deposits; // capital put into the account
     const list = allTrades; // already scoped to this account
     let bal = B0, peak = B0;
     const byDay = {};
-    list.forEach(t => { bal += t.pnl; peak = Math.max(peak, bal); byDay[t.date] = (byDay[t.date] || 0) + t.pnl; });
+    let wins = 0, losses = 0, grossWin = 0, grossLoss = 0, maxDDAmt = 0, maxDDReal = 0;
+    list.forEach(t => {
+        bal += t.pnl; peak = Math.max(peak, bal); byDay[t.date] = (byDay[t.date] || 0) + t.pnl;
+        if (t.pnl > 0) { wins++; grossWin += t.pnl; } else if (t.pnl < 0) { losses++; grossLoss += -t.pnl; }
+        const d = peak - bal; if (d > maxDDAmt) { maxDDAmt = d; maxDDReal = peak > 0 ? (d / peak) * 100 : 0; }
+    });
     const dd = B0 * (Number(acc.maxDDPct) || 0) / 100;
     const floor = acc.ddType === 'trailing' ? peak - dd : acc.ddType === 'locked' ? Math.min(B0, peak - dd) : B0 - dd;
     const dailyLimit = B0 * (Number(acc.dailyLossPct) || 0) / 100;
@@ -1971,28 +1988,40 @@ function computeAccount(acc, allTrades) {
     const dailyUsed = Math.max(0, -todayPnl);
     const target = B0 * (Number(acc.targetPct) || 0) / 100;
     const profit = bal - B0;
-    const bestDay = Math.max(0, ...Object.values(byDay));
+    const dayVals = Object.values(byDay);
+    const bestDay = Math.max(0, ...dayVals);
+    const worstDay = Math.min(0, ...dayVals);
     const dailyRatio = dailyLimit ? dailyUsed / dailyLimit : 0;
     const ddRatio = dd ? 1 - (bal - floor) / dd : 0;
     const worst = Math.max(dailyRatio, ddRatio);
+    const netBalance = bal - withdrawn; // money really inside the account: capital + trading P/L - withdrawals
+    const ddBreached = dd > 0 && ddRatio >= 1;
+    const dailyBreached = !live && dailyLimit > 0 && dailyRatio >= 1;
+    const wiped = live && B0 > 0 && netBalance <= 0.005;
+    const failed = ddBreached || dailyBreached || wiped;
+    const failReason = wiped ? 'Balance reached zero — all deposited money was lost.' : ddBreached ? 'Max drawdown limit reached.' : dailyBreached ? 'Daily loss limit reached.' : '';
     return {
-        B0, list, bal, peak, floor, dd, dailyLimit, todayPnl, dailyUsed, dailyLeft: dailyLimit - dailyUsed, ddLeft: bal - floor,
-        dailyRatio, ddRatio, target, profit, days: Object.keys(byDay).length, bestDay,
+        B0, startBal, deposits, withdrawn, netBalance, list, bal, peak, floor, dd, dailyLimit, todayPnl, dailyUsed, dailyLeft: dailyLimit - dailyUsed, ddLeft: bal - floor,
+        dailyRatio, ddRatio, target, profit, days: Object.keys(byDay).length, bestDay, worstDay,
+        wins, losses, winRate: list.length ? (wins / list.length) * 100 : 0, profitFactor: grossLoss > 0 ? grossWin / grossLoss : (grossWin > 0 ? Infinity : null),
+        avgWin: wins ? grossWin / wins : 0, avgLoss: losses ? grossLoss / losses : 0, maxDDAmt, maxDDReal,
         consPct: profit > 0 ? (bestDay / profit) * 100 : 0,
         targetProgress: target ? Math.max(0, Math.min(100, (profit / target) * 100)) : 0,
-        health: worst >= 1 ? 'breach' : worst >= 0.75 ? 'danger' : worst >= 0.5 ? 'caution' : 'safe'
+        failed, failReason,
+        health: failed ? 'breach' : worst >= 0.75 ? 'danger' : worst >= 0.5 ? 'caution' : 'safe'
     };
 }
 
-// A saved Active account must never be shown as Active after its tracked risk limits are breached.
-// The app also persists this status to MongoDB, so it remains breached after the daily counters reset.
+// A saved Active account must never be shown as Active after it has failed. The app also persists the new status
+// to MongoDB, so it stays locked after the daily counters reset.
 const effectiveAccountStatus = (account, metrics) => {
     const saved = String((account && account.status) || 'Active').trim();
-    const normalized = saved.toLowerCase();
-    if (normalized === 'breached') return 'Breached';
-    if (normalized === 'active' && metrics && metrics.health === 'breach') return 'Breached';
+    if (isFailedStatus(saved)) return failLabelFor(account);
+    if (saved.toLowerCase() === 'active' && metrics && metrics.failed) return failLabelFor(account);
     return saved || 'Active';
 };
+// A locked account (Failed / Wash) accepts no new trades; details stay visible.
+const isAccountLocked = (account, metrics) => isFailedStatus(effectiveAccountStatus(account, metrics));
 
 function AccountGuard({ account, trades }) {
     if (!account) return null;
@@ -2057,6 +2086,9 @@ const ensureUniqueAccountColors = (items = []) => {
     });
 };
 const isLiveAcc = (a) => !!a && a.type === 'Live';
+// live = own money at a broker; fundedLive = prop-firm account that is already funded (passed challenge / instant); challenge = evaluation phase
+const accGroup = (a) => isLiveAcc(a) ? 'live' : (a.type === 'Funded' || a.type === 'Instant' || a.phase === 'Funded') ? 'fundedLive' : 'challenge';
+const accFees = (a) => (Number(a.fee) || 0) + sumAmt(a.fees);
 const accInput = 'w-full px-3 py-2 rounded-xl border text-sm bg-[#141B30] border-[#232C45] text-slate-200';
 
 function Meter({ title, main, sub, ratio, color }) {
@@ -2103,12 +2135,12 @@ function AccountsPortfolioOverview({ accounts, tradesByAccount, activeId, onOpen
 
     const totals = useMemo(() => {
         const totalStarting = summaries.reduce((sum, item) => sum + item.metrics.B0, 0);
-        const totalBalance = summaries.reduce((sum, item) => sum + item.metrics.bal, 0);
+        const totalBalance = summaries.reduce((sum, item) => sum + item.metrics.netBalance, 0);
         const totalPnl = summaries.reduce((sum, item) => sum + item.metrics.profit, 0);
         const totalTrades = summaries.reduce((sum, item) => sum + item.list.length, 0);
         const totalWins = summaries.reduce((sum, item) => sum + item.wins, 0);
         const statusOf = (item) => effectiveAccountStatus(item.account, item.metrics).toLowerCase();
-        const alerts = summaries.filter(item => statusOf(item) === 'breached' || (!item.noLimits && item.metrics.health !== 'safe')).length;
+        const alerts = summaries.filter(item => isFailedStatus(statusOf(item)) || (!item.noLimits && item.metrics.health !== 'safe')).length;
         return {
             totalStarting, totalBalance, totalPnl, totalTrades, totalWins,
             winRate: totalTrades ? (totalWins / totalTrades) * 100 : 0,
@@ -2116,14 +2148,15 @@ function AccountsPortfolioOverview({ accounts, tradesByAccount, activeId, onOpen
             funded: summaries.filter(item => !isLiveAcc(item.account)).length,
             live: summaries.filter(item => isLiveAcc(item.account)).length,
             active: summaries.filter(item => statusOf(item) === 'active').length,
-            breached: summaries.filter(item => statusOf(item) === 'breached').length
+            breached: summaries.filter(item => isFailedStatus(statusOf(item))).length
         };
     }, [summaries]);
 
     const filterOptions = [
         { id: 'all', label: 'All accounts', count: summaries.length },
-        { id: 'funded', label: 'Funded', count: totals.funded },
-        { id: 'live', label: 'Live', count: totals.live },
+        { id: 'live', label: 'Live (own money)', count: totals.live },
+        { id: 'fundedLive', label: 'Funded Live', count: summaries.filter(i => accGroup(i.account) === 'fundedLive').length },
+        { id: 'challenge', label: 'Challenges', count: summaries.filter(i => accGroup(i.account) === 'challenge').length },
         { id: 'attention', label: 'Needs attention', count: totals.alerts }
     ];
     const visible = summaries.filter(item => {
@@ -2133,7 +2166,9 @@ function AccountsPortfolioOverview({ accounts, tradesByAccount, activeId, onOpen
         const matchesFilter = filter === 'all'
             || (filter === 'funded' && !isLiveAcc(a))
             || (filter === 'live' && isLiveAcc(a))
-            || (filter === 'attention' && (effectiveAccountStatus(a, item.metrics).toLowerCase() === 'breached' || (!item.noLimits && item.metrics.health !== 'safe')));
+            || (filter === 'fundedLive' && accGroup(a) === 'fundedLive')
+            || (filter === 'challenge' && accGroup(a) === 'challenge')
+            || (filter === 'attention' && (isFailedStatus(effectiveAccountStatus(a, item.metrics)) || (!item.noLimits && item.metrics.health !== 'safe')));
         return matchesQuery && matchesFilter;
     });
 
@@ -2351,10 +2386,84 @@ function AccountsPortfolioOverview({ accounts, tradesByAccount, activeId, onOpen
                 <div className="text-[11px] text-slate-500">Updated from closed trades</div>
             </div>
 
+            {(() => {
+                const groups = [
+                    { id: 'live', title: 'Live accounts', sub: 'Your own money at a broker', color: '#22C55E' },
+                    { id: 'fundedLive', title: 'Funded Live', sub: 'Prop-firm accounts that are already funded (challenge passed / instant)', color: '#6366F1' },
+                    { id: 'challenge', title: 'Challenges', sub: 'Accounts still in an evaluation phase', color: '#F59E0B' }
+                ].map(g => {
+                    const items = summaries.filter(i => accGroup(i.account) === g.id);
+                    const sum = (fn) => items.reduce((n, i) => n + fn(i), 0);
+                    const failedN = items.filter(i => isFailedStatus(effectiveAccountStatus(i.account, i.metrics))).length;
+                    const passedN = items.filter(i => effectiveAccountStatus(i.account, i.metrics).toLowerCase() === 'passed').length;
+                    return { ...g, items, failedN, passedN, net: sum(i => i.metrics.netBalance), capital: sum(i => i.metrics.B0), pnl: sum(i => i.metrics.profit), out: sum(i => i.metrics.withdrawn), fees: g.id === 'live' ? 0 : sum(i => accFees(i.account)) };
+                });
+                const grand = groups.reduce((n, g) => n + g.net, 0);
+                const liveG = groups[0];
+                const cash = (liveG.net - liveG.capital + liveG.out) + groups[1].out + groups[2].out - groups[1].fees - groups[2].fees;
+                if (!summaries.length) return null;
+                return (
+                    <div className="rounded-3xl border border-[#293451] bg-gradient-to-br from-[#151E35] via-[#10182C] to-[#0B1222] p-5 sm:p-6 space-y-5 acc-enter">
+                        <div className="flex flex-wrap items-end justify-between gap-4">
+                            <div>
+                                <div className="text-[10px] font-extrabold uppercase tracking-[.2em] text-indigo-300">Net assets dashboard</div>
+                                <div className="mt-2 text-3xl sm:text-4xl font-black text-white">{fm(grand)}</div>
+                                <div className="mt-1 text-[11px] text-slate-400">Net balance across all {summaries.length} accounts (deposits + trading P/L − withdrawals / payouts)</div>
+                            </div>
+                            <div className="text-right">
+                                <div className="text-[10px] font-extrabold uppercase tracking-widest text-slate-500">Your real cash result</div>
+                                <div className={`text-2xl font-black ${cash >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{cash >= 0 ? '+' : ''}{fm(cash)}</div>
+                                <div className="text-[10px] text-slate-500 max-w-[260px]">Live profit + withdrawals + payouts received − challenge / account fees. Funded-account balances belong to the firm, so only payouts count.</div>
+                            </div>
+                        </div>
+                        {grand > 0 && (
+                            <div>
+                                <div className="flex h-3 overflow-hidden rounded-full bg-white/5">
+                                    {groups.filter(g => g.net > 0).map(g => <div key={g.id} title={`${g.title} ${fm(g.net)}`} style={{ width: `${(g.net / grand) * 100}%`, background: g.color }} />)}
+                                </div>
+                                <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-[11px] text-slate-400">
+                                    {groups.map(g => <span key={g.id}><i className="inline-block h-2 w-2 rounded-full mr-1.5" style={{ background: g.color }} />{g.title} {grand > 0 ? `${Math.max(0, (g.net / grand) * 100).toFixed(0)}%` : ''}</span>)}
+                                </div>
+                            </div>
+                        )}
+                        <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+                            {groups.map(g => (
+                                <div key={g.id} className="rounded-2xl border border-[#293451] bg-[#0E1426] p-4" style={{ borderTop: `3px solid ${g.color}` }}>
+                                    <div className="flex items-start justify-between gap-2">
+                                        <div><div className="text-sm font-black text-white">{g.title}</div><div className="text-[10px] text-slate-500 mt-0.5">{g.sub}</div></div>
+                                        <span className="rounded-full px-2.5 py-1 text-[10px] font-extrabold" style={{ background: `${g.color}22`, color: g.color }}>{g.items.length}</span>
+                                    </div>
+                                    <div className={`mt-3 text-2xl font-black ${g.net >= 0 ? 'text-white' : 'text-rose-400'}`}>{fm(g.net)}</div>
+                                    <div className="text-[10px] uppercase tracking-widest font-bold text-slate-500">Net balance</div>
+                                    <div className="mt-3 grid grid-cols-2 gap-2 text-[11px]">
+                                        <div className="rounded-lg bg-white/[.03] p-2"><div className="text-slate-500">{g.id === 'live' ? 'Deposited' : 'Account size'}</div><b className="text-slate-200">{fm(g.capital)}</b></div>
+                                        <div className="rounded-lg bg-white/[.03] p-2"><div className="text-slate-500">Trading P/L</div><b className={g.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}>{g.pnl >= 0 ? '+' : ''}{fm(g.pnl)}</b></div>
+                                        <div className="rounded-lg bg-white/[.03] p-2"><div className="text-slate-500">{g.id === 'live' ? 'Withdrawn' : 'Payouts'}</div><b className="text-emerald-300">{fm(g.out)}</b></div>
+                                        <div className="rounded-lg bg-white/[.03] p-2"><div className="text-slate-500">{g.id === 'live' ? 'Failed (Wash)' : `Fees · ${g.id === 'challenge' ? `${g.passedN} passed` : 'paid'}`}</div><b className="text-slate-200">{g.id === 'live' ? `${g.failedN}` : fm(g.fees)}</b></div>
+                                    </div>
+                                    {g.id !== 'live' && g.failedN > 0 && <div className="mt-2 text-[10px] font-bold text-rose-400">{g.failedN} failed</div>}
+                                    <div className="mt-3 space-y-1.5">
+                                        {g.items.length === 0 ? <div className="text-[11px] text-slate-500">No accounts in this group.</div> : g.items.map(i => {
+                                            const st = effectiveAccountStatus(i.account, i.metrics);
+                                            return (
+                                                <button key={i.account.id} type="button" onClick={() => onOpenAccount && onOpenAccount(i.account.id)} className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[11px] hover:bg-white/5">
+                                                    <span className="truncate text-slate-300"><i className="inline-block h-2 w-2 rounded-full mr-1.5" style={{ background: i.account.color || g.color }} />{i.account.name}</span>
+                                                    <span className="flex items-center gap-2 shrink-0"><b className="text-slate-200">{fm(i.metrics.netBalance)}</b><span className="font-extrabold" style={{ color: isFailedStatus(st) ? '#F43F5E' : st.toLowerCase() === 'passed' ? '#22C55E' : '#60A5FA' }}>{st}</span></span>
+                                                </button>
+                                            );
+                                        })}
+                                    </div>
+                                </div>
+                            ))}
+                        </div>
+                    </div>
+                );
+            })()}
+
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-                {tile('Combined tracked balance', fm(totals.totalBalance), `Starting capital ${fm(totals.totalStarting)}`)}
+                {tile('Combined net balance', fm(totals.totalBalance), `Capital deposited ${fm(totals.totalStarting)} · after withdrawals`)}
                 {tile('Total net P&L', `${totals.totalPnl >= 0 ? '+' : ''}${fm(totals.totalPnl)}`, `${totals.totalStarting > 0 ? `${((totals.totalPnl / totals.totalStarting) * 100).toFixed(2)}% return on starting capital` : 'Add starting balances to calculate return'}`, totals.totalPnl >= 0 ? 'text-emerald-400' : 'text-rose-400')}
-                {tile('Closed trades', totals.totalTrades.toLocaleString('en-US'), `${totals.active} active · ${totals.breached} breached · ${totals.funded} funded · ${totals.live} live`)}
+                {tile('Closed trades', totals.totalTrades.toLocaleString('en-US'), `${totals.active} active · ${totals.breached} failed/wash · ${totals.funded} funded · ${totals.live} live`)}
                 {tile('Combined win rate', `${totals.winRate.toFixed(1)}%`, `${totals.totalWins} wins · ${totals.totalTrades - totals.totalWins} losses`, totals.winRate >= 50 ? 'text-emerald-400' : 'text-amber-300')}
             </div>
 
@@ -2380,7 +2489,7 @@ function AccountsPortfolioOverview({ accounts, tradesByAccount, activeId, onOpen
                         const accountNumber = accounts.findIndex(item => item.id === a.id) + 1;
                         const isSelected = a.id === activeId;
                         const status = effectiveAccountStatus(a, m);
-                        const statusColor = status.toLowerCase() === 'breached' ? '#F43F5E' : status.toLowerCase() === 'passed' ? '#22C55E' : status.toLowerCase() === 'closed' ? '#94A3B8' : '#60A5FA';
+                        const statusColor = isFailedStatus(status) ? '#F43F5E' : status.toLowerCase() === 'passed' ? '#22C55E' : status.toLowerCase() === 'closed' ? '#94A3B8' : '#60A5FA';
                         const dailyPct = m.dailyLimit > 0 ? Math.max(0, Math.min(100, m.dailyRatio * 100)) : 0;
                         const ddPct = m.dd > 0 ? Math.max(0, Math.min(100, m.ddRatio * 100)) : 0;
                         return (
@@ -2523,8 +2632,8 @@ function AccountCreateModal({ onClose, onSave }) {
     };
 
     const selects = live
-        ? [['ddType', 'Drawdown type', ['static', 'trailing']], ['status', 'Status', ['Active', 'Closed', 'Breached']]]
-        : [['type', 'Account type', ['Challenge', 'Instant', 'Funded']], ['phase', 'Phase', ['Phase 1', 'Phase 2', 'Funded']], ['ddType', 'Drawdown type', ['static', 'trailing', 'locked']], ['status', 'Status', ['Active', 'Passed', 'Breached']]];
+        ? [['ddType', 'Drawdown type', ['static', 'trailing']], ['status', 'Status', ['Active', 'Closed', 'Wash']]]
+        : [['type', 'Account type', ['Challenge', 'Instant', 'Funded']], ['phase', 'Phase', ['Phase 1', 'Phase 2', 'Funded']], ['ddType', 'Drawdown type', ['static', 'trailing', 'locked']], ['status', 'Status', ['Active', 'Passed', 'Failed']]];
 
     return (
         <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/75 p-3 backdrop-blur-md" onClick={onClose}>
@@ -2588,6 +2697,7 @@ function AccountCreateModal({ onClose, onSave }) {
 function AccountsPanel({ accounts, onSave, onDelete, onSelect, onOpenAccount, activeId, trades, accountTradesById, isLive }) {
     const [form, setForm] = useState(null); // null = closed
     const [payout, setPayout] = useState({ date: todayKey(), amount: '' });
+    const [deposit, setDeposit] = useState({ date: todayKey(), amount: '' });
     const acc = accounts.find(a => a.id === activeId) || (activeId === '__legacy' ? null : accounts[0]);
     const selectedAccountTrades = acc ? (accountTradesById?.[acc.id] || []) : trades;
     const m = acc ? computeAccount(acc, selectedAccountTrades) : null;
@@ -2608,10 +2718,17 @@ function AccountsPanel({ accounts, onSave, onDelete, onSelect, onOpenAccount, ac
         setPayout({ date: todayKey(), amount: '' });
     };
 
-    const sumPayouts = (a) => (a.payouts || []).reduce((s, p) => s + p.amount, 0);
+    const sumPayouts = (a) => (a.payouts || []).reduce((s, p) => s + p.amount, 0) * centK(a);
     const h = m ? HEALTH[m.health] : null;
     const accountStatus = acc && m ? effectiveAccountStatus(acc, m) : '';
-    const accountStatusColor = accountStatus.toLowerCase() === 'breached' ? '#F43F5E' : accountStatus.toLowerCase() === 'passed' ? '#22C55E' : accountStatus.toLowerCase() === 'closed' ? '#94A3B8' : '#60A5FA';
+    const accountStatusColor = isFailedStatus(accountStatus) ? '#F43F5E' : accountStatus.toLowerCase() === 'passed' ? '#22C55E' : accountStatus.toLowerCase() === 'closed' ? '#94A3B8' : '#60A5FA';
+    const locked = !!acc && !!m && isAccountLocked(acc, m);
+    const addDeposit = async () => {
+        const amt = parseFloat(deposit.amount);
+        if (!(amt > 0)) { alert('Enter a deposit amount greater than 0.'); return; }
+        await onSave({ ...acc, deposits: [...(acc.deposits || []), { date: deposit.date, amount: amt }] });
+        setDeposit({ date: todayKey(), amount: '' });
+    };
     const netCls = (v) => v >= 0 ? 'text-emerald-400' : 'text-rose-400';
     const card = 'p-5 rounded-2xl border bg-[#0E1426] border-[#232C45]';
     const lbl = 'text-[10px] font-extrabold uppercase tracking-widest text-slate-400';
@@ -2635,10 +2752,10 @@ function AccountsPanel({ accounts, onSave, onDelete, onSelect, onOpenAccount, ac
                                     return (
                                         <button type="button" key={key} onClick={() => {
                                             if (on) return;
-                                            const keepBreached = String(form.status || '').toLowerCase() === 'breached';
+                                            const keepBreached = isFailedStatus(form.status);
                                             setForm(key === 'live'
-                                                ? { ...form, ...ACC_LIVE, status: keepBreached ? 'Breached' : ACC_LIVE.status }
-                                                : { ...form, type: 'Challenge', phase: 'Phase 1', status: keepBreached ? 'Breached' : 'Active', dailyLossPct: 5, maxDDPct: 10, targetPct: 10, profitSplit: 80 });
+                                                ? { ...form, ...ACC_LIVE, status: keepBreached ? 'Wash' : ACC_LIVE.status }
+                                                : { ...form, isCent: false, type: 'Challenge', phase: 'Phase 1', status: keepBreached ? 'Failed' : 'Active', dailyLossPct: 5, maxDDPct: 10, targetPct: 10, profitSplit: 80 });
                                         }} className={`text-left p-3 rounded-xl border transition ${on ? 'border-indigo-500 bg-indigo-500/10' : 'border-[#232C45] bg-[#141B30] hover:border-indigo-500/40'}`}>
                                             <div className={`text-xs font-extrabold ${on ? 'text-indigo-300' : 'text-slate-200'}`}>{title}</div>
                                             <div className="text-[11px] text-slate-400 mt-0.5">{hint}</div>
@@ -2648,14 +2765,21 @@ function AccountsPanel({ accounts, onSave, onDelete, onSelect, onOpenAccount, ac
                             </div>
                         </div>
                         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                            {isLiveAcc(form) && (
+                                <label className="sm:col-span-2 lg:col-span-4 flex items-start gap-3 p-3 rounded-xl border border-[#232C45] bg-[#141B30] cursor-pointer">
+                                    <input type="checkbox" checked={!!form.isCent} onChange={(e) => setForm({ ...form, isCent: e.target.checked })} className="mt-0.5" />
+                                    <span><span className="block font-bold text-slate-200">Cent account (e.g. Exness USC)</span><span className="block text-[11px] text-slate-400 mt-0.5">Enter the starting balance, deposits, withdrawals and each trade's profit / loss in <b>cents (USC)</b> exactly as MT5 shows them. MintPip converts everything to USD (100 USC = $1) for balances, drawdown, reports and analytics.</span></span>
+                                </label>
+                            )}
                             {(isLiveAcc(form) ? ACC_FIELDS_LIVE : ACC_FIELDS).map(([k, label, type]) => (
-                                <label key={k} className="block"><span className="block font-bold mb-1 text-slate-400">{label}</span>
+                                <label key={k} className="block"><span className="block font-bold mb-1 text-slate-400">{form.isCent && isLiveAcc(form) && k === 'startBalance' ? 'Starting balance (USC cents)' : label}</span>
                                     <input type={type} value={form[k] ?? ''} onChange={(e) => setForm({ ...form, [k]: e.target.value })} className={accInput} />
+                                    {form.isCent && isLiveAcc(form) && k === 'startBalance' && Number(form.startBalance) > 0 && <span className="block text-[11px] text-emerald-400 mt-1">= {fm(Number(form.startBalance) / 100)} USD</span>}
                                 </label>
                             ))}
                             {(isLiveAcc(form)
-                                ? [['ddType', 'Drawdown type', ['static', 'trailing']], ['status', 'Status', String(form.status || '').toLowerCase() === 'breached' ? ['Breached'] : ['Active', 'Closed', 'Breached']]]
-                                : [['type', 'Account type', ['Challenge', 'Instant', 'Funded']], ['phase', 'Phase', ['Phase 1', 'Phase 2', 'Funded']], ['ddType', 'Drawdown type', ['static', 'trailing', 'locked']], ['status', 'Status', String(form.status || '').toLowerCase() === 'breached' ? ['Breached'] : ['Active', 'Passed', 'Breached']]]
+                                ? [['ddType', 'Drawdown type', ['static', 'trailing']], ['status', 'Status', isFailedStatus(form.status) ? ['Wash'] : ['Active', 'Closed', 'Wash']]]
+                                : [['type', 'Account type', ['Challenge', 'Instant', 'Funded']], ['phase', 'Phase', ['Phase 1', 'Phase 2', 'Funded']], ['ddType', 'Drawdown type', ['static', 'trailing', 'locked']], ['status', 'Status', isFailedStatus(form.status) ? ['Failed', 'Active'] : ['Active', 'Passed', 'Failed']]]
                             ).map(([k, label, opts]) => (
                                 <label key={k} className="block"><span className="block font-bold mb-1 text-slate-400">{label}{k === 'ddType' ? ' (locked = trails, stops at start balance)' : ''}</span>
                                     <select value={form[k]} onChange={(e) => setForm({ ...form, [k]: e.target.value })} className={accInput}>{opts.map(o => <option key={o} value={o}>{o}</option>)}</select>
@@ -2685,6 +2809,80 @@ function AccountsPanel({ accounts, onSave, onDelete, onSelect, onOpenAccount, ac
 
             {acc && m && (<>
                 {/* 1. Who is this account */}
+                {/* 0. Account overview: net balance and the numbers that matter */}
+                <section>
+                    <SectionHead title="Account overview" sub={`Net balance, deposits, drawdown and performance for ${acc.name}`} />
+                    {locked && (
+                        <div className="mb-4 p-4 rounded-2xl border text-xs" style={{ background: '#F43F5E1A', borderColor: '#F43F5E66', color: '#FDA4AF' }}>
+                            <div className="text-sm font-black text-rose-300">🔒 {accountStatus.toUpperCase()} — this account is locked</div>
+                            <div className="mt-1 leading-relaxed">{m.failReason || acc.lockedReason || (isLiveAcc(acc) ? 'The account lost its deposited money.' : 'The account reached its drawdown / loss limit.')} {isLiveAcc(acc) ? 'New trades cannot be added. Make a new deposit below to re-open it. All details and history stay visible.' : 'New trades cannot be added to a failed funded account. All details and history stay visible.'}</div>
+                        </div>
+                    )}
+                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+                        <div className={card} style={{ borderTop: `3px solid ${m.netBalance > 0 ? '#22C55E' : '#F43F5E'}` }}>
+                            <div className={lbl}>Net balance</div>
+                            <div className={`text-3xl font-black mt-2 ${m.netBalance > 0 ? 'text-white' : 'text-rose-400'}`}>{fm(m.netBalance)}</div>
+                            <div className="text-[11px] text-slate-400 mt-2">Deposited {fm(m.B0)} {m.profit >= 0 ? '+' : '−'} trading {fm(Math.abs(m.profit))} − withdrawn {fm(m.withdrawn)}</div>
+                        </div>
+                        <div className={card}>
+                            <div className={lbl}>Net trading P/L</div>
+                            <div className={`text-2xl font-black mt-2 ${netCls(m.profit)}`}>{m.profit >= 0 ? '+' : ''}{fm(m.profit)}</div>
+                            <div className="text-[11px] text-slate-400 mt-2">{m.B0 ? `${((m.profit / m.B0) * 100).toFixed(2)}% of capital` : '—'} · {m.list.length} closed trade{m.list.length === 1 ? '' : 's'}</div>
+                        </div>
+                        <div className={card}>
+                            <div className={lbl}>{isLiveAcc(acc) ? 'Total deposited' : 'Starting balance'}</div>
+                            <div className="text-2xl font-black mt-2 text-white">{fm(m.B0)}</div>
+                            <div className="text-[11px] text-slate-400 mt-2">{isLiveAcc(acc) ? `Start ${fm(m.startBal)} + ${(acc.deposits || []).length} deposit(s) ${fm(m.deposits)}` : `Firm account since ${acc.startDate || '—'}`}</div>
+                        </div>
+                        <div className={card}>
+                            <div className={lbl}>{isLiveAcc(acc) ? 'Withdrawn' : 'Payouts received'}</div>
+                            <div className="text-2xl font-black mt-2 text-emerald-400">{fm(m.withdrawn)}</div>
+                            <div className="text-[11px] text-slate-400 mt-2">{isLiveAcc(acc) ? `Total return ${fm(m.netBalance - m.B0 + m.withdrawn)}` : `Fee ${fm(Number(acc.fee) || 0)} · net ${fm(m.withdrawn - (Number(acc.fee) || 0))}`}</div>
+                        </div>
+                        <div className={card}>
+                            <div className={lbl}>Max drawdown (realized)</div>
+                            <div className="text-2xl font-black mt-2 text-amber-300">{fm(m.maxDDAmt)} <span className="text-sm">({m.maxDDReal.toFixed(2)}%)</span></div>
+                            <div className="text-[11px] text-slate-400 mt-2">{m.dd ? `Limit ${acc.maxDDPct}% (${fm(m.dd)}) · ${fm(Math.max(0, m.ddLeft))} left above floor ${fm(m.floor)}` : 'No drawdown limit set'}</div>
+                        </div>
+                        <div className={card}>
+                            <div className={lbl}>Win rate</div>
+                            <div className="text-2xl font-black mt-2 text-white">{m.winRate.toFixed(1)}%</div>
+                            <div className="text-[11px] text-slate-400 mt-2">{m.wins} wins · {m.losses} losses · PF {m.profitFactor === null ? '—' : Number.isFinite(m.profitFactor) ? m.profitFactor.toFixed(2) : '∞'}</div>
+                        </div>
+                        <div className={card}>
+                            <div className={lbl}>Average win / loss</div>
+                            <div className="text-2xl font-black mt-2 text-white"><span className="text-emerald-400">{fm(m.avgWin)}</span> / <span className="text-rose-400">{fm(-m.avgLoss)}</span></div>
+                            <div className="text-[11px] text-slate-400 mt-2">Best day {fm(m.bestDay)} · worst day {fm(m.worstDay)}</div>
+                        </div>
+                        <div className={card}>
+                            <div className={lbl}>Status</div>
+                            <div className="text-2xl font-black mt-2" style={{ color: accountStatusColor }}>{accountStatus}</div>
+                            <div className="text-[11px] text-slate-400 mt-2">Peak balance {fm(m.peak)} · {m.days} trading day{m.days === 1 ? '' : 's'}</div>
+                        </div>
+                    </div>
+                    {isLiveAcc(acc) && (
+                        <div className={`${card} mt-4`}>
+                            <div className="text-xs font-bold text-white mb-1">{locked ? 'Deposit to re-open this account' : 'Record a deposit'}</div>
+                            <p className="text-[11px] text-slate-400 mb-3">{locked ? 'A WASH account stays locked until a new deposit lifts the balance above zero (and above your drawdown floor, if you set one).' : 'Add extra money you put into this live account. It raises your capital and net balance.'}</p>
+                            <div className="flex flex-wrap items-end gap-2">
+                                <label className="text-xs"><span className="block font-bold mb-1 text-slate-400">Deposit date</span><input type="date" value={deposit.date} onChange={(e) => setDeposit({ ...deposit, date: e.target.value })} className={accInput} /></label>
+                                <label className="text-xs"><span className="block font-bold mb-1 text-slate-400">{acc.isCent ? 'Amount deposited (USC cents)' : 'Amount deposited ($)'}</span><input type="number" value={deposit.amount} onChange={(e) => setDeposit({ ...deposit, amount: e.target.value })} className={accInput} /></label>
+                                <button onClick={addDeposit} className="px-4 py-2.5 rounded-xl text-xs font-bold bg-emerald-500 text-slate-950">{locked ? 'Deposit & re-open' : 'Add deposit'}</button>
+                            </div>
+                            {(acc.deposits || []).length > 0 && (
+                                <div className="flex flex-wrap gap-2 mt-4">
+                                    {acc.deposits.map(d => (
+                                        <span key={d.id} className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-[11px] font-bold bg-indigo-500/10 border border-indigo-500/30 text-indigo-300">
+                                            {d.date} · +{acc.isCent ? `${d.amount} USC ≈ ${fm(d.amount / 100)}` : fm(d.amount)}
+                                            <button onClick={() => { if (window.confirm('Remove this deposit? The account may lock again.')) onSave({ ...acc, deposits: acc.deposits.filter(x => x.id !== d.id) }); }} className="opacity-70 hover:opacity-100" aria-label="Remove deposit"><Ico n="x" className="w-3 h-3" /></button>
+                                        </span>
+                                    ))}
+                                </div>
+                            )}
+                        </div>
+                    )}
+                </section>
+
                 <section>
                     <SectionHead title="Account details" sub="Identity and current status" />
                     <div className={`${card} flex flex-wrap items-center justify-between gap-4`} style={{ borderLeft: `3px solid ${acc.color || '#6366F1'}` }}>
@@ -2694,7 +2892,7 @@ function AccountsPanel({ accounts, onSave, onDelete, onSelect, onOpenAccount, ac
                         </div>
                         <div className="flex items-center gap-3">
                             <span className="px-3 py-1.5 rounded-full text-[11px] font-extrabold" style={{ background: `${accountStatusColor}22`, color: accountStatusColor, border: `1px solid ${accountStatusColor}66` }}>● {accountStatus}</span>
-                            {accountStatus.toLowerCase() !== 'breached' && <span className="px-3 py-1.5 rounded-full text-[11px] font-extrabold" style={{ background: `${h.color}22`, color: h.color, border: `1px solid ${h.color}66` }}>● {h.label}</span>}
+                            {!isFailedStatus(accountStatus) && <span className="px-3 py-1.5 rounded-full text-[11px] font-extrabold" style={{ background: `${h.color}22`, color: h.color, border: `1px solid ${h.color}66` }}>● {h.label}</span>}
                             <button onClick={() => setForm({ ...acc })} className="px-3 py-2 rounded-xl text-xs font-bold bg-[#141B30] border border-[#232C45] text-slate-300"><Ico n="edit" /> Edit</button>
                             <button onClick={remove} className="px-3 py-2 rounded-xl text-xs font-bold bg-rose-500/10 border border-rose-500/30 text-rose-400"><Ico n="trash" /> Delete</button>
                         </div>
@@ -2743,7 +2941,7 @@ function AccountsPanel({ accounts, onSave, onDelete, onSelect, onOpenAccount, ac
                     <div className={`${card} space-y-5`}>
                         {isLiveAcc(acc) ? (
                             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                                <div><div className={lbl}>Starting deposit</div><div className="text-white font-black text-xl mt-1">{fm(m.B0)}</div></div>
+                                <div><div className={lbl}>Total deposited</div><div className="text-white font-black text-xl mt-1">{fm(m.B0)}</div></div>
                                 <div><div className={lbl}>Withdrawn</div><div className="text-emerald-400 font-black text-xl mt-1">{fm(sumPayouts(acc))}</div></div>
                                 <div><div className={lbl}>Total return (balance + withdrawn − deposit)</div><div className={`font-black text-xl mt-1 ${netCls(m.bal + sumPayouts(acc) - m.B0)}`}>{fm(m.bal + sumPayouts(acc) - m.B0)}</div></div>
                             </div>
@@ -2758,14 +2956,14 @@ function AccountsPanel({ accounts, onSave, onDelete, onSelect, onOpenAccount, ac
                             <div className="text-xs font-bold text-white mb-3">{isLiveAcc(acc) ? 'Record a withdrawal' : 'Record a payout'}</div>
                             <div className="flex flex-wrap items-end gap-2">
                                 <label className="text-xs"><span className="block font-bold mb-1 text-slate-400">{isLiveAcc(acc) ? 'Withdrawal date' : 'Payout date'}</span><input type="date" value={payout.date} onChange={(e) => setPayout({ ...payout, date: e.target.value })} className={accInput} /></label>
-                                <label className="text-xs"><span className="block font-bold mb-1 text-slate-400">{isLiveAcc(acc) ? 'Amount withdrawn ($)' : 'Amount received ($)'}</span><input type="number" value={payout.amount} onChange={(e) => setPayout({ ...payout, amount: e.target.value })} className={accInput} /></label>
+                                <label className="text-xs"><span className="block font-bold mb-1 text-slate-400">{isLiveAcc(acc) ? (acc.isCent ? 'Amount withdrawn (USC cents)' : 'Amount withdrawn ($)') : 'Amount received ($)'}</span><input type="number" value={payout.amount} onChange={(e) => setPayout({ ...payout, amount: e.target.value })} className={accInput} /></label>
                                 <button onClick={addPayout} className="px-4 py-2.5 rounded-xl text-xs font-bold bg-[#6366F1] text-white">{isLiveAcc(acc) ? 'Add withdrawal' : 'Add payout'}</button>
                             </div>
                             {(acc.payouts || []).length > 0 && (
                                 <div className="flex flex-wrap gap-2 mt-4">
                                     {acc.payouts.map(p => (
                                         <span key={p.id} className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-[11px] font-bold bg-emerald-500/10 border border-emerald-500/30 text-emerald-300">
-                                            {p.date} · {fm(p.amount)}
+                                            {p.date} · {acc.isCent ? `${p.amount} USC ≈ ${fm(p.amount / 100)}` : fm(p.amount)}
                                             <button onClick={() => onSave({ ...acc, payouts: acc.payouts.filter(x => x.id !== p.id) })} className="opacity-70 hover:opacity-100" aria-label="Remove payout"><Ico n="x" className="w-3 h-3" /></button>
                                         </span>
                                     ))}
@@ -2787,7 +2985,7 @@ function AccountsPanel({ accounts, onSave, onDelete, onSelect, onOpenAccount, ac
 // ---------------------------------------------------------------------------
 const effectiveRisk = (acc, g) => {
     if (acc) {
-        const B0 = toNum(acc.startBalance);
+        const B0 = toNum(acc.startBalance) * centK(acc);
         return {
             startBal: B0,
             dailyLimit: B0 * toNum(acc.dailyLossPct) / 100,
@@ -2932,7 +3130,7 @@ function PageToolbar({ tab, isLive, accounts, activeId, setActiveId, trades, acc
     const acc = hasAccounts ? accounts.find(a => a.id === activeId) : null;
     const m = acc ? computeAccount(acc, accountTradesById[acc.id] || trades) : null;
     const accountStatus = acc && m ? effectiveAccountStatus(acc, m) : '';
-    const accountStatusColor = accountStatus.toLowerCase() === 'breached' ? '#F43F5E' : accountStatus.toLowerCase() === 'passed' ? '#22C55E' : accountStatus.toLowerCase() === 'closed' ? '#94A3B8' : '#60A5FA';
+    const accountStatusColor = isFailedStatus(accountStatus) ? '#F43F5E' : accountStatus.toLowerCase() === 'passed' ? '#22C55E' : accountStatus.toLowerCase() === 'closed' ? '#94A3B8' : '#60A5FA';
     const showStats = m && (tab === 'overview' || tab === 'analytics');
     const cell = (label, value, cls = 'text-white') => (
         <div className="min-w-0">
@@ -3016,7 +3214,7 @@ const AnSec = ({ title, children }) => (
 );
 const anInput = 'w-full px-3 py-2 rounded-xl border text-xs bg-[#141B30] border-[#232C45] text-slate-200';
 
-function ChartAnalyzer({ apiBase, onUseInJournal }) {
+function ChartAnalyzer({ apiBase, onUseInJournal, trades = [] }) {
     const [shots, setShots] = useState({ main: null, htf: null });
     const shotsRef = useRef(shots);
     shotsRef.current = shots;
@@ -3117,6 +3315,8 @@ function ChartAnalyzer({ apiBase, onUseInJournal }) {
     const st = { met: ['✓', 'text-emerald-400'], not_met: ['✕', 'text-rose-400'], unclear: ['?', 'text-amber-400'] };
 
     return (
+        <div className="space-y-4">
+        {trades.length > 0 && <div className="rounded-2xl border bg-[#0E1426] border-[#232C45] p-4"><div className="flex items-center justify-between gap-3"><div><div className="text-sm font-black text-white">Strategy-version backtest context</div><div className="text-[11px] text-slate-400 mt-1">{trades.length} executed backtest trades are loaded into the dashboard analytics.</div></div><div className="text-xs font-black text-indigo-300">{trades.reduce((a,t)=>a+(Number(t.pnl)||0),0)>=0?'+':''}${trades.reduce((a,t)=>a+(Number(t.pnl)||0),0).toFixed(2)} net</div></div><div className="mt-3 flex flex-wrap gap-2">{[...new Set(trades.map(t=>t.strategyVersionCode).filter(Boolean))].map(v=><span key={v} className="rounded-lg border border-indigo-400/20 bg-indigo-500/10 px-2.5 py-1 text-[10px] font-bold text-indigo-300">{v}</span>)}</div></div>}
         <div className="grid grid-cols-1 lg:grid-cols-5 gap-5">
             <div className="lg:col-span-2 space-y-4">
                 <div className="p-5 rounded-2xl border bg-[#0E1426] border-[#232C45] space-y-4">
@@ -3237,8 +3437,405 @@ function ChartAnalyzer({ apiBase, onUseInJournal }) {
                 )}
             </div>
         </div>
+        </div>
     );
 }
+
+// ---------------------------------------------------------------------------
+// ICT Silver Bullet Backtesting workspace (separate from Live / Forward Test).
+// Uses the existing React, Chart.js, API_BASE and password-token helpers.
+// ---------------------------------------------------------------------------
+const BT_CHECKLIST = [
+    ['liquiditySweep', 'Liquidity sweep'], ['bslSsl', 'BSL / SSL'], ['eqhEql', 'EQH / EQL'],
+    ['smtConfirmation', 'SMT confirmation'], ['displacement', 'Displacement'],
+    ['fiveMConfirmation', '5M confirmation'], ['mssConfirmation', '1M MSS confirmation'],
+    ['cisdConfirmation', 'CISD confirmation'], ['fvgFormation', 'FVG formation'],
+    ['fvgEntryLocation', 'FVG entry location'], ['crtConfirmation', 'CRT confirmation'], ['oteConfirmation', 'OTE confirmation']
+];
+const btNYDate = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+const btEmptyForm = (versionId = '') => ({
+    date: btNYDate(), pair: 'GBPUSD', session: 'London', entryTimeNY: '03:30',
+    strategyVersionId: versionId, strategyVersionCode: '', direction: 'BUY', dayType: '', htfBias: 'Bullish',
+    entryTimeframe: 'M1', confirmationTimeframe: 'M5 / M15', higherTimeframe: 'H4', entryType: 'Limit', liquidityRef: 'Asia High', ictChecklist: Object.fromEntries(BT_CHECKLIST.map(([k])=>[k,false])), entryPrice: '', slPrice: '', tpPrice: '', exitPrice: '',
+    riskPct: '0.5', plannedR: '', actualR: '', netR: '', outcome: 'Win', signalStatus: 'executed', fvgEntryLocation: '', riskGroupId: '',
+    fvgType: 'Bullish', fvgFresh: 'YES', setupGrade: 'A', sampleType: 'development', setupValid: true,
+    tradeReasoning: '', mistakes: [], lessonsLearned: '', note: '', screenshotUrl: '', riskGroupId: ''
+});
+const btNum = (v) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
+const btCalculateR = (form) => {
+    const entry = Number(form.entryPrice), stop = Number(form.slPrice), target = Number(form.tpPrice), exit = Number(form.exitPrice);
+    const direction = String(form.direction || '').toUpperCase();
+    const validBase = [entry, stop, target].every(Number.isFinite) && entry > 0 && stop > 0 && target > 0;
+    const correctSide = validBase && (direction === 'BUY' ? stop < entry && target > entry : direction === 'SELL' ? stop > entry && target < entry : false);
+    const riskDistance = correctSide ? Math.abs(entry - stop) : 0;
+    const plannedR = riskDistance > 0 ? Math.abs(target - entry) / riskDistance : null;
+    const realizedR = correctSide && Number.isFinite(exit) && exit > 0 && riskDistance > 0 ? (direction === 'BUY' ? exit - entry : entry - exit) / riskDistance : null;
+    return { valid: correctSide, plannedR, realizedR, outcome: realizedR === null ? 'Pending exit' : realizedR > 0.0000001 ? 'Win' : realizedR < -0.0000001 ? 'Loss' : 'Breakeven' };
+};
+const btMoney = (v) => `${v < 0 ? '-' : ''}$${Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const btSignedR = (v) => `${v > 0 ? '+' : ''}${v.toFixed(2)}R`;
+const btTradeDateSort = (a, b) => String(a.date || '').localeCompare(String(b.date || '')) || String(a.entryTimeNY || '').localeCompare(String(b.entryTimeNY || '')) || String(a.createdAt || '').localeCompare(String(b.createdAt || ''));
+const btStats = (rows) => {
+    const ordered = [...rows].filter(t => !t.signalStatus || t.signalStatus === 'executed').sort(btTradeDateSort);
+    const rs = ordered.map(t => Number(t.netR)).filter(Number.isFinite);
+    const wins = ordered.filter(t => String(t.outcome).toLowerCase() === 'win').length;
+    const losses = ordered.filter(t => String(t.outcome).toLowerCase() === 'loss').length;
+    const breakeven = ordered.filter(t => ['breakeven', 'be'].includes(String(t.outcome).toLowerCase())).length;
+    const grossWin = rs.filter(x => x > 0).reduce((a, b) => a + b, 0);
+    const grossLoss = Math.abs(rs.filter(x => x < 0).reduce((a, b) => a + b, 0));
+    const netR = rs.reduce((a, b) => a + b, 0);
+    let equity = 0, peak = 0, maxDD = 0, streak = 0, longestLoss = 0;
+    const equitySeries = [], drawdownSeries = [];
+    ordered.forEach(t => {
+        const r = Number(t.netR);
+        if (!Number.isFinite(r)) return;
+        equity += r; peak = Math.max(peak, equity); maxDD = Math.max(maxDD, peak - equity);
+        equitySeries.push(equity); drawdownSeries.push(equity - peak);
+        if (String(t.outcome).toLowerCase() === 'loss' || r < 0) { streak++; longestLoss = Math.max(longestLoss, streak); } else streak = 0;
+    });
+    const winRs = rs.filter(x => x > 0), lossRs = rs.filter(x => x < 0);
+    const dates = new Set(ordered.map(t => t.date).filter(Boolean));
+    const best = rs.length ? Math.max(...rs) : null, worst = rs.length ? Math.min(...rs) : null;
+    return { total: ordered.length, wins, losses, breakeven, winRate: wins + losses ? wins / (wins + losses) * 100 : 0,
+        profitFactor: grossLoss ? grossWin / grossLoss : grossWin > 0 ? Infinity : null,
+        expectancy: rs.length ? netR / rs.length : 0, netR, averageR: rs.length ? netR / rs.length : 0,
+        maxDD, best, worst, tradingDays: dates.size, longestLoss, avgWinR: winRs.length ? winRs.reduce((a,b)=>a+b,0)/winRs.length : 0,
+        avgLossR: lossRs.length ? Math.abs(lossRs.reduce((a,b)=>a+b,0)/lossRs.length) : 0,
+        equitySeries, drawdownSeries, grossWin, grossLoss, currentLossStreak: streak, currentDD: peak - equity };
+};
+const btCsvCell = (v) => { let t=String(v??''); if(/^[=+\-@]/.test(t)&&!/^\-?\d+(\.\d+)?$/.test(t)) t="'"+t; return `"${t.replace(/"/g,'""')}"`; };
+const btDownloadCsv = (filename, rows) => {
+    const csv = rows.map(row => row.map(btCsvCell).join(',')).join('\r\n');
+    const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob); const a = document.createElement('a');
+    a.href = url; a.download = filename; document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+};
+const btParseCsv = (text) => {
+    const rows = []; let row = [], cell = '', quoted = false;
+    for (let i = 0; i < text.length; i++) {
+        const ch = text[i], next = text[i + 1];
+        if (ch === '"' && quoted && next === '"') { cell += '"'; i++; }
+        else if (ch === '"') quoted = !quoted;
+        else if (ch === ',' && !quoted) { row.push(cell); cell = ''; }
+        else if ((ch === '\n' || ch === '\r') && !quoted) {
+            if (ch === '\r' && next === '\n') i++;
+            row.push(cell); if (row.some(x => String(x).trim() !== '')) rows.push(row); row = []; cell = '';
+        } else cell += ch;
+    }
+    row.push(cell); if (row.some(x => String(x).trim() !== '')) rows.push(row);
+    if (!rows.length) return [];
+    const normalize = (v) => String(v || '').replace(/^\uFEFF/, '').trim().toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    const headerAt = rows.findIndex(r => { const h=r.map(normalize); return h.includes('date') && h.includes('pair') && h.includes('session') && (h.some(x=>['net r after costs','net r','realized r'].includes(x)) || (h.includes('entry price') && h.includes('stop price') && h.includes('take profit price') && h.includes('exit price'))); });
+    const index = headerAt >= 0 ? headerAt : 0;
+    const headers = rows[index].map(normalize);
+    return rows.slice(index + 1).map(values => Object.fromEntries(headers.map((h, i) => [h, values[i] ?? ''])));
+};
+const btCsvGet = (row, ...keys) => { for (const k of keys) if (row[k] !== undefined && String(row[k]).trim() !== '') return row[k]; return ''; };
+const btYes = (v) => ['yes', 'true', '1', 'y', 'valid'].includes(String(v || '').trim().toLowerCase());
+const btMaybe = (v) => { const x=String(v||'').trim().toLowerCase(); if(!x||['na','n/a','not recorded','—','-'].includes(x)) return null; if(['no','false','0','n','invalid'].includes(x)) return false; return true; };
+const btPercentValue = (v) => { const raw=String(v??'').trim(); if(!raw) return ''; const n=parseFloat(raw.replace('%','')); if(!Number.isFinite(n)) return ''; return raw.includes('%') || (n>0 && n<=0.01) ? n* (raw.includes('%') ? 1 : 100) : n; };
+
+function BacktestChart({ title, subtitle, type = 'bar', labels = [], datasets = [], isDark }) {
+    const canvasRef = useRef(null);
+    const signature = JSON.stringify({ labels, datasets });
+    useEffect(() => {
+        if (!canvasRef.current) return;
+        const parsed = JSON.parse(signature);
+        const chart = new Chart(canvasRef.current, {
+            type, data: { labels: parsed.labels, datasets: parsed.datasets.map((d, i) => ({
+                ...d, borderWidth: d.borderWidth ?? 2, borderRadius: type === 'bar' ? 7 : 0,
+                pointRadius: type === 'line' ? 2 : 0, tension: 0.32,
+                borderColor: d.borderColor || ['#818CF8', '#34D399', '#F59E0B', '#F472B6'][i % 4],
+                backgroundColor: d.backgroundColor || (type === 'line' ? 'rgba(129,140,248,.12)' : ['rgba(129,140,248,.75)','rgba(52,211,153,.75)','rgba(245,158,11,.75)','rgba(244,114,182,.75)'][i % 4]),
+                fill: d.fill ?? (type === 'line')
+            })) },
+            options: { responsive: true, maintainAspectRatio: false, interaction: { intersect: false, mode: 'index' },
+                plugins: { legend: { display: parsed.datasets.length > 1, labels: { color: isDark ? '#94A3B8' : '#64748B', usePointStyle: true, boxWidth: 7 } },
+                    tooltip: { backgroundColor: isDark ? '#111827' : '#FFFFFF', titleColor: isDark ? '#F8FAFC' : '#0F172A', bodyColor: isDark ? '#CBD5E1' : '#334155', borderColor: isDark ? '#334155' : '#E2E8F0', borderWidth: 1, padding: 10 } },
+                scales: { x: { grid: { display: false }, ticks: { color: isDark ? '#64748B' : '#94A3B8', maxRotation: 0, autoSkip: true } },
+                    y: { grid: { color: isDark ? 'rgba(148,163,184,.10)' : 'rgba(15,23,42,.07)' }, ticks: { color: isDark ? '#64748B' : '#94A3B8' } } }
+            }
+        });
+        return () => chart.destroy();
+    }, [signature, type, isDark]);
+    return <div className={`rounded-2xl border p-4 transition-all duration-200 hover:-translate-y-0.5 hover:shadow-xl ${isDark ? 'bg-[#111A2D] border-white/10' : 'bg-white border-slate-200'}`}>
+        <div className="mb-3"><div className={`text-sm font-extrabold ${isDark ? 'text-white' : 'text-slate-900'}`}>{title}</div>{subtitle && <div className="text-[11px] text-slate-500 mt-1">{subtitle}</div>}</div>
+        {labels.length ? <div className="h-56"><canvas ref={canvasRef} /></div> : <div className="h-56 flex items-center justify-center text-xs text-slate-500">No trade data for this chart yet.</div>}
+    </div>;
+}
+
+function BacktestWorkspace({ view, isDark, accountBalance, newTradeSignal = 0, onChanged, onNewTradeHandled }) {
+    const onChangedRef = useRef(onChanged); onChangedRef.current = onChanged;
+    const [versions, setVersions] = useState([]), [trades, setTrades] = useState([]);
+    const [loading, setLoading] = useState(true), [saving, setSaving] = useState(false), [error, setError] = useState(''), [toast, setToast] = useState('');
+    const [filters, setFilters] = useState({ from: '', to: '', pair: '', session: '', versionId: '', direction: '', result: '' });
+    const [journalSearch, setJournalSearch] = useState(''), [journalPage, setJournalPage] = useState(1);
+    const [formOpen, setFormOpen] = useState(false), [editingId, setEditingId] = useState(''), [form, setForm] = useState(btEmptyForm()), [detailTrade, setDetailTrade] = useState(null);
+    const [versionOpen, setVersionOpen] = useState(false), [editingVersionId, setEditingVersionId] = useState('');
+    const [versionDraft, setVersionDraft] = useState({ code: '', name: '', testName: '', description: '', rules: '', status: 'active', requiredChecklist: [] });
+    const [beforeFiles, setBeforeFiles] = useState([]), [afterFiles, setAfterFiles] = useState([]), [existingImgs, setExistingImgs] = useState({ before: [], after: [] }), [removeImgs, setRemoveImgs] = useState([]), [pendingNew, setPendingNew] = useState(false);
+    const [sortMetric, setSortMetric] = useState('expectancy'), [importVersionId, setImportVersionId] = useState(''), [importRows, setImportRows] = useState([]), [importName, setImportName] = useState(''), [importResult, setImportResult] = useState(null);
+    const darkCard = isDark ? 'bg-[#111A2D] border-white/10 text-slate-100' : 'bg-white border-slate-200 text-slate-900';
+    const muted = isDark ? 'text-slate-400' : 'text-slate-500';
+    const inputCls = `w-full rounded-xl border px-3 py-2.5 text-xs outline-none focus:ring-2 focus:ring-indigo-500/40 ${isDark ? 'bg-[#0B1222] border-white/10 text-slate-100' : 'bg-white border-slate-200 text-slate-900'}`;
+    const auth = (json = true) => ({ ...(json ? { 'Content-Type': 'application/json' } : {}), ...(getToken() ? { Authorization: `Bearer ${getToken()}` } : {}) });
+    const notify = (msg) => { setToast(msg); window.setTimeout(() => setToast(''), 3500); };
+    const loadData = async () => {
+        setLoading(true); setError('');
+        try {
+            const vr = await fetch(`${API_BASE}/api/backtest/versions`, { headers: auth() });
+            const vd = await vr.json(); if (!vr.ok) throw new Error(vd.error || 'Could not load strategy versions.')
+            const versionList = Array.isArray(vd.data) ? vd.data : []; setVersions(versionList);
+            const baseline = versionList.find(v=>v.status==='active'&&!v.locked) || versionList.find(v=>v.code==='V1_BASELINE') || versionList[0];
+            if (baseline) { setFilters(prev=>prev.versionId?prev:{...prev,versionId:baseline._id}); if (!importVersionId) setImportVersionId(baseline._id); }
+            let all = [], page = 1, pages = 1;
+            do {
+                const tr = await fetch(`${API_BASE}/api/backtest/trades?page=${page}&limit=500`, { headers: auth() });
+                const td = await tr.json(); if (!tr.ok) throw new Error(td.error || 'Could not load backtest trades.');
+                all = all.concat(Array.isArray(td.data) ? td.data : []); pages = Number(td.pages) || 1; page++;
+            } while (page <= pages && page <= 100);
+            setTrades(all);
+        } catch (e) { setError(e.message || 'Could not connect to the backtesting API.'); }
+        finally { setLoading(false); if (onChangedRef.current) onChangedRef.current(); }
+    };
+    useEffect(() => { loadData(); }, []);
+    // A click on "New Backtest Trade" opens the form once; the parent then clears the signal so switching tabs never re-opens it.
+    useEffect(() => { if (newTradeSignal > 0) { setPendingNew(true); if (onNewTradeHandled) onNewTradeHandled(); } }, [newTradeSignal]);
+    useEffect(() => { if (pendingNew && !loading) { setPendingNew(false); openNewTrade(); } }, [pendingNew, loading]);
+
+    const versionMap = useMemo(() => Object.fromEntries(versions.map(v => [String(v._id), v])), [versions]);
+    const filtered = useMemo(() => trades.filter(t => {
+        if (!t.strategyVersionId) return false; // keep legacy/unassigned backtest rows out of version research metrics
+        if (filters.from && String(t.date) < filters.from) return false;
+        if (filters.to && String(t.date) > filters.to) return false;
+        if (filters.pair && t.pair !== filters.pair) return false;
+        if (filters.session && t.session !== filters.session) return false;
+        if (filters.versionId && t.strategyVersionId !== filters.versionId) return false;
+        if (filters.direction && t.direction !== filters.direction) return false;
+        if (filters.result && String(t.outcome).toLowerCase() !== filters.result.toLowerCase()) return false;
+        return true;
+    }), [trades, filters]);
+    const stats = useMemo(() => filters.versionId && filters.versionId!=='__unassigned__' ? btStats(filtered) : btStats([]), [filtered,filters.versionId]);
+    const comparisonRows = useMemo(() => trades.filter(t => { if (!t.strategyVersionId) return false; if (filters.from && String(t.date)<filters.from) return false; if (filters.to && String(t.date)>filters.to) return false; if (filters.pair && t.pair!==filters.pair) return false; if (filters.session && t.session!==filters.session) return false; if (filters.direction && t.direction!==filters.direction) return false; if (filters.result && String(t.outcome).toLowerCase()!==filters.result.toLowerCase()) return false; return true; }), [trades,filters.from,filters.to,filters.pair,filters.session,filters.direction,filters.result]);
+    const dashboardRows = filters.versionId && filters.versionId!=='__unassigned__' ? filtered.filter(t=>!t.signalStatus||t.signalStatus==='executed') : [];
+    const journalFiltered = useMemo(() => trades.filter(t => {
+        if (filters.versionId === '__unassigned__' && t.strategyVersionId) return false;
+        if (filters.versionId && filters.versionId !== '__unassigned__' && t.strategyVersionId !== filters.versionId) return false;
+        if (filters.from && String(t.date || '') < filters.from) return false;
+        if (filters.to && String(t.date || '') > filters.to) return false;
+        if (filters.pair && (t.pair || String(t.pairDirection || '').split(' - ')[0].replace('/', '')) !== filters.pair) return false;
+        if (filters.session && t.session !== filters.session) return false;
+        if (filters.direction && (t.direction || (String(t.pairDirection || '').includes('SELL') ? 'SELL' : 'BUY')) !== filters.direction) return false;
+        if (filters.result && String(t.outcome).toLowerCase() !== filters.result.toLowerCase()) return false;
+        return true;
+    }), [trades,filters]);
+    const sortedFiltered = useMemo(() => [...journalFiltered].sort((a,b) => btTradeDateSort(b,a)), [journalFiltered]);
+    const pagedJournal = sortedFiltered.filter(t => !journalSearch || `${t._id} ${t.pair} ${t.strategyVersionCode} ${t.note || ''}`.toLowerCase().includes(journalSearch.toLowerCase())).slice((journalPage-1)*25, journalPage*25);
+    const updateForm = (key, value) => setForm(prev => ({ ...prev, [key]: value }));
+    const openableVersions = versions.filter(v => v.status === 'active' && !v.locked);
+    const resetImages = (t = null) => { setBeforeFiles([]); setAfterFiles([]); setRemoveImgs([]); setExistingImgs({ before: t?.beforeCharts || [], after: t?.afterCharts || [] }); };
+    const openNewTrade = () => {
+        const first = openableVersions[0];
+        if (!first) { setError('No strategy version is open for new trades. Finish / reopen a version in "Strategy Versions" first.'); return; }
+        setEditingId(''); setError(''); resetImages(); setForm(btEmptyForm(first._id)); setFormOpen(true);
+    };
+    const openEditTrade = (t) => { setEditingId(t._id); setError(''); resetImages(t); setForm({ ...btEmptyForm(t.strategyVersionId), ...t, pair: t.pair || String(t.pairDirection || '').split(' - ')[0], direction: t.direction || (String(t.pairDirection || '').includes('SELL') ? 'SELL' : 'BUY'), ictChecklist: t.ictChecklist || {}, mistakes: t.mistakes || [] }); setFormOpen(true); };
+    // Only the checklist items that belong to the chosen version are shown / saved
+    const formVersion = versionMap[form.strategyVersionId];
+    const formRequired = (editingId && Array.isArray(form.strategyRequiredChecklistSnapshot) && form.strategyRequiredChecklistSnapshot.length ? form.strategyRequiredChecklistSnapshot : formVersion?.requiredChecklist) || [];
+    const addImages = (kind, fileList) => {
+        const picked = Array.from(fileList || []).filter(f => /^image\//.test(f.type));
+        const tooBig = picked.find(f => f.size > 10 * 1024 * 1024);
+        if (tooBig) { setError(`${tooBig.name} is larger than 10 MB.`); return; }
+        const setter = kind === 'before' ? setBeforeFiles : setAfterFiles;
+        setter(prev => [...prev, ...picked].slice(0, 10));
+    };
+    const closeForm = () => { setFormOpen(false); setBeforeFiles([]); setAfterFiles([]); };
+    const saveTrade = async (e) => {
+        e.preventDefault(); setSaving(true); setError('');
+        try {
+            const keep = new Set(formRequired);
+            const checklist = Object.fromEntries(BT_CHECKLIST.filter(([k]) => keep.has(k)).map(([k]) => [k, !!form.ictChecklist?.[k]]));
+            const payload = { ...form, ictChecklist: checklist, fvgEntryLocation: keep.has('fvgEntryLocation') ? form.fvgEntryLocation : '', strategyVersionCode: versionMap[form.strategyVersionId]?.code || form.strategyVersionCode, riskPct: String(form.riskPct??'').trim()===''?1:Number(form.riskPct), entryPrice: form.entryPrice === '' ? null : Number(form.entryPrice), slPrice: form.slPrice === '' ? null : Number(form.slPrice), tpPrice: form.tpPrice === '' ? null : Number(form.tpPrice), exitPrice: form.exitPrice === '' ? null : Number(form.exitPrice), mistakes: Array.isArray(form.mistakes) ? form.mistakes : String(form.mistakes || '').split(',').map(x=>x.trim()).filter(Boolean), removeImages: removeImgs };
+            ['beforeCharts','afterCharts','screenshotPublicIds','_id','__v','createdAt','updatedAt'].forEach(k => delete payload[k]);
+            const fd = new FormData();
+            fd.append('data', JSON.stringify(payload));
+            beforeFiles.forEach(f => fd.append('beforeChart', f));
+            afterFiles.forEach(f => fd.append('afterChart', f));
+            const url = editingId ? `${API_BASE}/api/backtest/trades/${editingId}` : `${API_BASE}/api/backtest/trades`;
+            const r = await fetch(url, { method: editingId ? 'PATCH' : 'POST', headers: auth(false), body: fd });
+            const d = await r.json(); if (!r.ok) throw new Error(d.error || 'Could not save this trade.');
+            closeForm(); setEditingId(''); notify(editingId ? 'Trade updated.' : 'Trade saved.'); await loadData();
+        } catch (e2) { setError(e2.message); }
+        finally { setSaving(false); }
+    };
+    const deleteTrade = async (t) => {
+        if (!window.confirm(`Delete backtest trade BT-${String(t._id).slice(-6)}? This cannot be undone.`)) return;
+        try { const r = await fetch(`${API_BASE}/api/backtest/trades/${t._id}`, { method: 'DELETE', headers: auth(false) }); const d = await r.json(); if (!r.ok) throw new Error(d.error || 'Delete failed.'); notify('Trade deleted.'); await loadData(); }
+        catch (e) { setError(e.message); }
+    };
+    const openVersion = (v = null) => { setEditingVersionId(v?._id || ''); setVersionDraft(v ? { code: v.code, name: v.name, testName: v.testName || '', description: v.description || '', rules: v.rules || '', status: v.status || 'active', requiredChecklist: v.requiredChecklist || [] } : { code: '', name: '', testName: '', description: '', rules: '', status: 'active', requiredChecklist: ['liquiditySweep','smtConfirmation','fiveMConfirmation','displacement','mssConfirmation','fvgFormation','fvgEntryLocation'] }); setVersionOpen(true); };
+    const saveVersion = async (e) => {
+        e.preventDefault(); setSaving(true);
+        try { const r = await fetch(editingVersionId ? `${API_BASE}/api/backtest/versions/${editingVersionId}` : `${API_BASE}/api/backtest/versions`, { method: editingVersionId ? 'PATCH' : 'POST', headers: auth(), body: JSON.stringify(versionDraft) }); const d = await r.json(); if (!r.ok) throw new Error(d.error || 'Could not save version.'); setVersionOpen(false); notify('Strategy version saved.'); await loadData(); }
+        catch (e2) { setError(e2.message); } finally { setSaving(false); }
+    };
+    const duplicateVersion = async (v) => { try { const r = await fetch(`${API_BASE}/api/backtest/versions/${v._id}/duplicate`, { method: 'POST', headers: auth() }); const d = await r.json(); if (!r.ok) throw new Error(d.error || 'Could not duplicate version.'); notify('Version duplicated as an inactive draft.'); await loadData(); } catch(e) { setError(e.message); } };
+    const archiveVersion = async (v) => { if (!window.confirm(`Archive ${v.name}? Existing trades will remain linked to it.`)) return; try { const r = await fetch(`${API_BASE}/api/backtest/versions/${v._id}`, { method: 'PATCH', headers: auth(), body: JSON.stringify({ status: 'archived' }) }); const d = await r.json(); if (!r.ok) throw new Error(d.error || 'Could not archive version.'); notify('Version archived.'); await loadData(); } catch(e) { setError(e.message); } };
+    const setVersionStatus = async (v, status) => {
+        const msg = status === 'completed' ? `Mark ${v.code} as completed? The next version will unlock and ${v.code} will stop accepting new trades (you can reopen it later).` : `Reopen ${v.code}? Later versions will be locked again until it is completed.`;
+        if (!window.confirm(msg)) return;
+        try { const r = await fetch(`${API_BASE}/api/backtest/versions/${v._id}`, { method: 'PATCH', headers: auth(), body: JSON.stringify({ status }) }); const d = await r.json(); if (!r.ok) throw new Error(d.error || 'Could not change version status.'); notify(status === 'completed' ? `${v.code} completed — next version unlocked.` : `${v.code} reopened.`); await loadData(); }
+        catch (e) { setError(e.message); }
+    };
+    const exportRows = (rows, suffix) => {
+        const headers = ['Trade ID','Date','Pair','Session','Direction','NY Time','Strategy Version','Version Name Snapshot','Signal Status','Sample Type','HTF Bias','Higher Timeframe','Confirmation Timeframe','Entry Timeframe','Liquidity Ref','Entry Type','FVG Entry Location','Entry','Stop','Target','Exit','Risk %','Planned R','Realized R','Result','Setup Grade','Shared Risk Group','Strategy Rules Snapshot','Required Checklist Snapshot','Checklist JSON','Reasoning','Mistakes','Lessons','Notes','Screenshot URL'];
+        const body = rows.map(t => [t._id,t.date,t.pair,t.session,t.direction,t.entryTimeNY,t.strategyVersionCode,t.strategyVersionNameSnapshot,t.signalStatus||'executed',t.sampleType,t.htfBias,t.higherTimeframe,t.confirmationTimeframe,t.entryTimeframe,t.liquidityRef,t.entryType,t.fvgEntryLocation,t.entryPrice,t.slPrice,t.tpPrice,t.exitPrice,t.riskPct,t.plannedR,t.actualR,t.outcome,t.setupGrade,t.riskGroupId,t.strategyRulesSnapshot,(t.strategyRequiredChecklistSnapshot||[]).join('; '),JSON.stringify(t.ictChecklist || {}),t.tradeReasoning,(t.mistakes||[]).join('; '),t.lessonsLearned,t.note,t.screenshotUrl]);
+        btDownloadCsv(`mintpip-backtest-${suffix}-${new Date().toISOString().slice(0,10)}.csv`, [headers,...body]);
+    };
+    const onImportFile = async (file) => {
+        if (!file) return; setImportName(file.name); setImportResult(null);
+        try { const parsed = btParseCsv(await file.text()); const selected = importVersionId;
+            const mapped = parsed.map(row => {
+                const versionCode = String(btCsvGet(row,'version','strategy version','strategy version code') || '').toUpperCase();
+                const v = versions.find(x => x.code.toUpperCase() === versionCode) || versions.find(x => String(x._id) === selected);
+                const out = String(btCsvGet(row,'result')).toUpperCase();
+                return { strategyVersionId: v?._id || '', strategyVersionCode: v?.code || versionCode, date: btCsvGet(row,'date'), pair: String(btCsvGet(row,'pair')).toUpperCase(), session: btCsvGet(row,'session'), direction: String(btCsvGet(row,'direction')).toUpperCase(), entryTimeNY: btCsvGet(row,'ny time','entry time ny'), dayType: btCsvGet(row,'day type'), htfBias: btCsvGet(row,'htf bias'), liquidityRef: btCsvGet(row,'liquidity ref'), entryTimeframe: 'M1',
+                    ictChecklist: { liquiditySweep: btMaybe(btCsvGet(row,'sweep valid')), smtConfirmation: btMaybe(btCsvGet(row,'smt valid')), cisdConfirmation: btMaybe(btCsvGet(row,'cisd valid')), fiveMConfirmation: btMaybe(btCsvGet(row,'5m confirmation')), mssConfirmation: btMaybe(btCsvGet(row,'1m mss valid')), fvgFormation: btCsvGet(row,'fvg type') ? true : null, fvgFresh: btCsvGet(row,'fvg fresh') || null, bslSsl: null, eqhEql: null, displacement: null, fvgEntryLocation: null, crtConfirmation: null, oteConfirmation: null },
+                    fvgType: btCsvGet(row,'fvg type'), fvgFresh: btCsvGet(row,'fvg fresh'), entryType: btCsvGet(row,'entry type'), fvgEntryLocation: btCsvGet(row,'fvg entry location'), actualR: '', entryPrice: btCsvGet(row,'entry price'), slPrice: btCsvGet(row,'stop price','sl price'), tpPrice: btCsvGet(row,'take profit price','target price','tp price'), exitPrice: btCsvGet(row,'exit price'), riskPct: btPercentValue(btCsvGet(row,'risk')), plannedR: btCsvGet(row,'planned r'), netR: btCsvGet(row,'net r after costs','net r'), outcome: out === 'WIN' ? 'Win' : out === 'LOSS' ? 'Loss' : out === 'BE' ? 'Breakeven' : out, spreadPips: btCsvGet(row,'spread pips'), commission: btCsvGet(row,'commission'), slippagePips: btCsvGet(row,'slippage pips'), setupGrade: btCsvGet(row,'setup grade'), screenshotUrl: btCsvGet(row,'screenshot link','screenshot'), note: btCsvGet(row,'notes'), sampleType: 'development', signalStatus: 'executed' };
+            });
+            const issues = mapped.map((x,i) => { const missing=[]; if(!x.strategyVersionId) missing.push('strategy version'); if(!/^\d{4}-\d{2}-\d{2}$/.test(String(x.date||''))) missing.push('valid date'); if(!x.pair) missing.push('pair'); if(!['London','New York AM'].includes(x.session)) missing.push('session'); if(!['BUY','SELL'].includes(x.direction)) missing.push('direction'); if(String(x.riskPct??'').trim()===''||!Number.isFinite(Number(x.riskPct))) missing.push('risk %'); if(![x.entryPrice,x.slPrice,x.tpPrice,x.exitPrice].every(v=>String(v??'').trim()!==''&&Number.isFinite(Number(v)))) missing.push('Entry / Stop / Take-profit / Exit prices'); return missing.length?`Row ${i+1}: missing or invalid ${missing.join(', ')}.`:null; }).filter(Boolean);
+            const valid = mapped.filter(x => x.strategyVersionId && /^\d{4}-\d{2}-\d{2}$/.test(String(x.date||'')) && x.pair && ['London','New York AM'].includes(x.session) && ['BUY','SELL'].includes(x.direction) && String(x.riskPct??'').trim()!=='' && Number.isFinite(Number(x.riskPct)) && [x.entryPrice,x.slPrice,x.tpPrice,x.exitPrice].every(v=>String(v??'').trim()!==''&&Number.isFinite(Number(v))));
+            setImportRows(valid); setImportResult({ parsed: parsed.length, ready: valid.length, invalid: parsed.length-valid.length, errors: issues });
+        } catch(e) { setError('Could not read this CSV. Export the version worksheet as CSV UTF-8 and try again.'); }
+    };
+    const importCsv = async () => {
+        if (!importRows.length) return; setSaving(true);
+        try { const r = await fetch(`${API_BASE}/api/backtest/trades/import`, { method: 'POST', headers: auth(), body: JSON.stringify({ rows: importRows }) }); const d = await r.json(); if (!r.ok) throw new Error(d.error || 'Import failed.'); setImportResult(d); setImportRows([]); notify(`${d.imported || 0} trades imported; ${d.duplicates || 0} duplicates skipped.`); await loadData(); }
+        catch(e) { setError(e.message); } finally { setSaving(false); }
+    };
+
+    const versionStats = useMemo(() => versions.map(v => { const rows = comparisonRows.filter(t => t.strategyVersionId === String(v._id)); return { version: v, rows, stats: btStats(rows) }; }), [versions,comparisonRows]);
+    const versionStatsAll = useMemo(() => versions.map(v => { const rows = trades.filter(t => t.strategyVersionId === String(v._id)); return { version: v, rows, stats: btStats(rows) }; }), [versions,trades]);
+    const chartRows = [...dashboardRows].sort(btTradeDateSort);
+    const equityLabels = chartRows.map((t,i)=>`${String(t.date||'').slice(5)} #${i+1}`);
+    const monthlyMap = {}; dashboardRows.forEach(t => { const k=String(t.date||'').slice(0,7); if(k) monthlyMap[k]=(monthlyMap[k]||0)+btNum(t.netR); });
+    const byPair = ['GBPUSD','EURUSD'].map(pair => ({ pair, stats: btStats(dashboardRows.filter(t=>t.pair===pair)) }));
+    const bySession = ['London','New York AM'].map(session => ({ session, stats: btStats(dashboardRows.filter(t=>t.session===session)) }));
+    const byDirection = ['BUY','SELL'].map(direction => ({ direction, stats: btStats(dashboardRows.filter(t=>t.direction===direction)) }));
+    const versionChart = versionStats.map(x=>({ label:x.version.code.replace('_',' '), winRate:x.stats.winRate, pf:Number.isFinite(x.stats.profitFactor)?x.stats.profitFactor:0 }));
+    const currentDay = btNYDate();
+    const researchTrades = trades.filter(t=>t.strategyVersionId);
+    const riskTrades = filters.versionId && filters.versionId!=='__unassigned__' ? researchTrades.filter(t=>t.strategyVersionId===filters.versionId && (!t.signalStatus||t.signalStatus==='executed')) : [];
+    const todayRows = riskTrades.filter(t=>t.date===currentDay).sort((a,b)=>String(a.entryTimeNY||'').localeCompare(String(b.entryTimeNY||'')));
+    const todayRiskGroups = Object.values(todayRows.reduce((acc,t)=>{const k=t.riskGroupId?`group:${t.riskGroupId}`:`trade:${t._id}`;if(!acc[k])acc[k]={risk:0,netR:0};acc[k].risk=Math.max(acc[k].risk,btNum(t.riskPct));acc[k].netR+=btNum(t.netR);return acc;},{}));
+    const todayAccountChange = todayRiskGroups.reduce((sum,g)=>sum+g.risk*g.netR,0);
+    const todayRiskUsage = todayRiskGroups.reduce((sum,g)=>sum+g.risk,0);
+    const allStats = btStats(riskTrades);
+    const violations = useMemo(() => {
+        const out=[]; const grouped={};
+        [...riskTrades].sort(btTradeDateSort).forEach(t=>{ (grouped[t.date] ||= []).push(t); });
+        Object.entries(grouped).forEach(([date, day]) => day.forEach((t,i) => {
+            const v=versionMap[t.strategyVersionId], required=Array.isArray(t.strategyRequiredChecklistSnapshot)?t.strategyRequiredChecklistSnapshot:(v?.requiredChecklist||['liquiditySweep','smtConfirmation','fiveMConfirmation','mssConfirmation','fvgFormation']);
+            const missing=required.filter(k=>t.ictChecklist?.[k]===false); const unrecorded=required.filter(k=>t.ictChecklist?.[k]===undefined||t.ictChecklist?.[k]===null);
+            if (Math.abs(btNum(t.riskPct)-0.5)>0.001) out.push({id:t._id,date,message:`Risk ${t.riskPct}% differs from the 0.5% standard.`});
+            if (t.plannedR!==null && t.plannedR!==undefined && btNum(t.plannedR)<2) out.push({id:t._id,date,message:`Planned RR ${t.plannedR} is below 1:2.`});
+            if (!t.entryTimeNY) out.push({id:t._id,date,message:'New York entry time is missing.'});
+            else { const mins=Number(String(t.entryTimeNY).slice(0,2))*60+Number(String(t.entryTimeNY).slice(3,5)); const inLondon=mins>=180&&mins<240, inNY=mins>=600&&mins<660; if(!inLondon&&!inNY) out.push({id:t._id,date,message:`Entry time ${t.entryTimeNY} is outside the 03:00–04:00 and 10:00–11:00 NY windows.`}); else if((t.session==='London'&&!inLondon)||(t.session==='New York AM'&&!inNY)) out.push({id:t._id,date,message:'Selected session does not match the New York Silver Bullet time window.'}); }
+            if(missing.length) out.push({id:t._id,date,message:`Required checklist not confirmed: ${missing.map(k=>BT_CHECKLIST.find(x=>x[0]===k)?.[1]||k).join(', ')}.`}); if(unrecorded.length) out.push({id:t._id,date,message:`Checklist data not recorded (review): ${unrecorded.map(k=>BT_CHECKLIST.find(x=>x[0]===k)?.[1]||k).join(', ')}.`});
+            if(i>=2) out.push({id:t._id,date,message:'More than two trades were recorded on this day.'});
+            if(i===1 && String(day[0].outcome).toLowerCase()==='win') out.push({id:t._id,date,message:'A second trade was recorded after the first trade was a win.'});
+            if(i===1 && String(day[0].outcome).toLowerCase()==='loss' && t.setupValid===false) out.push({id:t._id,date,message:'Second trade after a loss was marked as an invalid setup.'});
+        }));
+        return out;
+    },[riskTrades,versionMap]);
+    const viewTitle = ({'bt-dashboard':'Backtest Dashboard','bt-journal':'Trade Journal','bt-versions':'Strategy Versions','bt-compare':'Strategy Comparison','bt-risk':'Risk Monitor','bt-import':'Import / Export'})[view] || 'Backtesting';
+    const statTile = (label,value,sub,tone='neutral') => <div key={label} className={`rounded-2xl border p-4 transition-all duration-200 hover:-translate-y-0.5 hover:shadow-xl ${darkCard}`}><div className={`text-[10px] uppercase tracking-wider font-bold ${muted}`}>{label}</div><div className={`text-xl font-black mt-2 ${tone==='good'?'text-emerald-400':tone==='bad'?'text-rose-400':isDark?'text-white':'text-slate-900'}`}>{value}</div>{sub&&<div className={`text-[10px] mt-1 ${muted}`}>{sub}</div>}</div>;
+    const filterBar = <div className={`grid grid-cols-2 md:grid-cols-7 gap-2 rounded-2xl border p-3 ${darkCard}`}>
+        <input aria-label="From date" type="date" className={inputCls} value={filters.from} onChange={e=>setFilters(p=>({...p,from:e.target.value}))}/>
+        <input aria-label="To date" type="date" className={inputCls} value={filters.to} onChange={e=>setFilters(p=>({...p,to:e.target.value}))}/>
+        <select className={inputCls} value={filters.pair} onChange={e=>setFilters(p=>({...p,pair:e.target.value}))}><option value="">All pairs</option><option>GBPUSD</option><option>EURUSD</option></select>
+        <select className={inputCls} value={filters.session} onChange={e=>setFilters(p=>({...p,session:e.target.value}))}><option value="">All sessions</option><option>London</option><option>New York AM</option></select>
+        {view==='bt-compare' ? <div className={`${inputCls} flex items-center`}>All versions compared</div> : <select className={inputCls} value={filters.versionId} onChange={e=>{setFilters(p=>({...p,versionId:e.target.value}));setJournalPage(1);}}><option value="">{view==='bt-journal'?'All versions':'Choose one version…'}</option>{view==='bt-journal'&&<option value="__unassigned__">Unassigned legacy</option>}{versions.map(v=><option key={v._id} value={v._id}>{v.code}{v.status==='completed'?' ✓':v.locked?' 🔒':''}</option>)}</select>}
+        <select className={inputCls} value={filters.direction} onChange={e=>setFilters(p=>({...p,direction:e.target.value}))}><option value="">Both directions</option><option value="BUY">Buy</option><option value="SELL">Sell</option></select>
+        <select className={inputCls} value={filters.result} onChange={e=>setFilters(p=>({...p,result:e.target.value}))}><option value="">All results</option><option value="Win">Win</option><option value="Loss">Loss</option><option value="Breakeven">Breakeven</option></select>
+    </div>;
+
+    return <div className="space-y-5 bt-enter"><style>{`@keyframes btFadeIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}.bt-enter{animation:btFadeIn .35s ease-out both}`}</style>
+        <div className={`relative overflow-hidden rounded-3xl border p-5 md:p-7 ${isDark?'bg-gradient-to-br from-[#182344] via-[#111A30] to-[#0B1222] border-indigo-400/20':'bg-gradient-to-br from-indigo-50 via-white to-slate-50 border-indigo-100'}`}>
+            <div className="absolute -right-12 -top-20 w-64 h-64 rounded-full bg-indigo-500/10 blur-3xl pointer-events-none"/>
+            <div className="relative flex flex-wrap items-center justify-between gap-4">
+                <div><div className="text-[10px] font-black uppercase tracking-[.22em] text-indigo-400">ICT 2022 · Silver Bullet + SMT</div><h2 className={`text-2xl md:text-3xl font-black mt-2 ${isDark?'text-white':'text-slate-900'}`}>{viewTitle}</h2><p className={`text-xs mt-2 max-w-2xl ${muted}`}>Version-isolated research workspace · New York time windows · R-multiples and P/L are calculated automatically from trade prices and risk %.  {trades.filter(t=>!t.strategyVersionId).length ? `${trades.filter(t=>!t.strategyVersionId).length} legacy backtest record(s) remain unassigned and are excluded from version statistics.` : ''}</p></div>
+                <div className="flex flex-wrap items-center gap-2"><button onClick={loadData} className={`px-4 py-2.5 rounded-xl border text-xs font-bold ${darkCard}`}>↻ Refresh</button><button onClick={()=>exportRows(view==='bt-journal'?journalFiltered:(view==='bt-compare'||view==='bt-versions')?comparisonRows:filtered,'filtered')} className="px-4 py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-white text-xs font-extrabold">Export filtered CSV</button>{view==='bt-journal'&&<button onClick={openNewTrade} className="px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-extrabold">+ Add backtest trade</button>}</div>
+            </div>
+        </div>
+        {error && <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 text-rose-300 p-3 text-xs flex items-start justify-between gap-3"><span>{error}</span><button onClick={()=>setError('')} className="font-bold">Dismiss</button></div>}
+        {toast && <div className="fixed top-5 right-5 z-[90] rounded-xl bg-emerald-500 text-slate-950 px-4 py-3 text-xs font-extrabold shadow-xl">{toast}</div>}
+        {loading ? <div className={`rounded-2xl border p-12 text-center ${darkCard}`}><div className="animate-pulse text-sm font-bold">Loading backtest data from MongoDB…</div></div> : <>
+        {view==='bt-dashboard' && <>
+            {filterBar}
+            {!filters.versionId && <div className={`rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-300`}>Choose one strategy version to display its equity curve and core performance metrics. Version comparison charts below still compare all versions over the same date and market filters.</div>}
+            <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-5 gap-3">
+                {statTile('Total trades',stats.total,`${stats.tradingDays} trading days`)}{statTile('Wins / Losses',`${stats.wins} / ${stats.losses}`,`${stats.breakeven} breakeven`)}{statTile('Win rate',`${stats.winRate.toFixed(1)}%`,'Breakeven excluded',stats.winRate>=50?'good':'neutral')}{statTile('Profit factor',stats.profitFactor===null?'—':Number.isFinite(stats.profitFactor)?stats.profitFactor.toFixed(2):'∞','Gross winning R / gross losing R',stats.profitFactor>=1?'good':'bad')}{statTile('Realized R',btSignedR(stats.netR),`${stats.averageR.toFixed(2)}R expectancy`,stats.netR>=0?'good':'bad')}{statTile('Expectancy',btSignedR(stats.expectancy),'Average net R per trade',stats.expectancy>=0?'good':'bad')}{statTile('Max drawdown',`-${stats.maxDD.toFixed(2)}R`,'Peak-to-trough on cumulative R')}{statTile('Average R',btSignedR(stats.averageR),'Per executed trade')}{statTile('Best / Worst',`${stats.best===null?'—':btSignedR(stats.best)} / ${stats.worst===null?'—':btSignedR(stats.worst)}`,'Best and worst realized trades')}{statTile('Longest losing streak',`${stats.longestLoss}`,'Consecutive losing trades')}
+            </div>
+            <div className="grid xl:grid-cols-2 gap-4">
+                <BacktestChart title="Equity Curve" subtitle="Cumulative net R, chronological order" type="line" labels={equityLabels} datasets={[{label:'Cumulative R',data:stats.equitySeries,borderColor:'#818CF8',backgroundColor:'rgba(129,140,248,.12)'}]} isDark={isDark}/>
+                <BacktestChart title="Drawdown" subtitle="Distance below the running equity peak, in R" type="line" labels={equityLabels} datasets={[{label:'Drawdown R',data:stats.drawdownSeries,borderColor:'#FB7185',backgroundColor:'rgba(251,113,133,.12)'}]} isDark={isDark}/>
+                <BacktestChart title="Monthly Performance" subtitle="Realized R by calendar month" type="bar" labels={Object.keys(monthlyMap).sort()} datasets={[{label:'Realized R',data:Object.keys(monthlyMap).sort().map(k=>Number(monthlyMap[k].toFixed(2)))}]} isDark={isDark}/>
+                <BacktestChart title="Win Rate by Strategy Version" subtitle="Win rate excludes breakeven trades" type="bar" labels={versionChart.map(x=>x.label)} datasets={[{label:'Win rate %',data:versionChart.map(x=>Number(x.winRate.toFixed(1))),backgroundColor:'rgba(52,211,153,.72)'}]} isDark={isDark}/>
+                <BacktestChart title="Profit Factor Comparison" subtitle="Gross positive R divided by absolute negative R" type="bar" labels={versionChart.map(x=>x.label)} datasets={[{label:'Profit factor',data:versionChart.map(x=>Number(x.pf.toFixed(2))),backgroundColor:'rgba(129,140,248,.72)'}]} isDark={isDark}/>
+                <BacktestChart title="Performance by Pair" subtitle="Realized R" type="bar" labels={byPair.map(x=>x.pair)} datasets={[{label:'Realized R',data:byPair.map(x=>x.stats.netR)}]} isDark={isDark}/>
+                <BacktestChart title="Performance by Session" subtitle="Realized R" type="bar" labels={bySession.map(x=>x.session)} datasets={[{label:'Realized R',data:bySession.map(x=>x.stats.netR)}]} isDark={isDark}/>
+                <BacktestChart title="Long vs Short" subtitle="Realized R by direction" type="bar" labels={byDirection.map(x=>x.direction)} datasets={[{label:'Realized R',data:byDirection.map(x=>x.stats.netR)}]} isDark={isDark}/>
+                <BacktestChart title="R-Multiple Distribution" subtitle="Trade counts by realized R band" type="bar" labels={['≤ -2R','-2R to -1R','-1R to 0R','0R to 1R','1R to 2R','≥ 2R']} datasets={[{label:'Trades',data:[-2,-1,0,1,2,3].map((x,i)=>dashboardRows.filter(t=>{const r=btNum(t.netR); return i===0?r<=-2:i===1?r>-2&&r<=-1:i===2?r>-1&&r<0:i===3?r>=0&&r<1:i===4?r>=1&&r<2:r>=2;}).length)}]} isDark={isDark}/>
+            </div>
+            <div className={`rounded-2xl border p-4 ${darkCard}`}><div className="font-extrabold text-sm">Research integrity</div><p className={`text-xs mt-2 ${muted}`}>These metrics describe recorded trades only. They do not prove future profitability. Compare versions over the same date range and market conditions, and validate frozen rules on unseen data. Use confirmed swings (2-left / 2-right after the right-side candles close), fully closed 5M sweep candles and a fully closed 1M FVG third candle. Only executed trades count in wins, losses, R statistics and risk monitoring; skipped, expired, unfilled and invalid signals remain visible in the journal only. Core metrics and equity are for the selected version; the version-comparison charts compare each version separately.</p></div>
+        </>}
+        {view==='bt-journal' && <>
+            {filterBar}
+            {trades.some(t=>!t.strategyVersionId) && <div className={`rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-300`}>{trades.filter(t=>!t.strategyVersionId).length} existing backtest record(s) have no strategy version. Select “Unassigned legacy” and edit a record to attach it to V1–V8. These records are excluded from strategy statistics until assigned.</div>}
+            <div className="flex flex-wrap items-center justify-between gap-3"><input className={`${inputCls} max-w-sm`} placeholder="Search trade ID, pair, version or notes…" value={journalSearch} onChange={e=>{setJournalSearch(e.target.value);setJournalPage(1);}}/><div className={`text-xs ${muted}`}>{sortedFiltered.length} filtered trades · 25 per page · legacy records can be assigned to a version by editing</div></div>
+            <div className={`overflow-x-auto rounded-2xl border ${darkCard}`}><table className="w-full text-left text-xs min-w-[980px]"><thead className={isDark?'bg-white/5 text-slate-400':'bg-slate-50 text-slate-500'}><tr>{['Date / ID','Pair','Session / NY','Version','Direction','Signal Status','Realized R','Result','Sample','Actions'].map(x=><th key={x} className="px-3 py-3 font-extrabold uppercase tracking-wide">{x}</th>)}</tr></thead><tbody>{pagedJournal.map(t=><tr key={t._id} className={`border-t ${isDark?'border-white/5 hover:bg-white/[.03]':'border-slate-100 hover:bg-slate-50'}`}><td className="px-3 py-3"><div className="font-bold">{t.date}</div><div className={muted}>BT-{String(t._id).slice(-6)}</div></td><td className="px-3 py-3 font-extrabold">{t.pair}</td><td className="px-3 py-3">{t.session}<div className={muted}>{t.entryTimeNY||'—'} NY</div></td><td className="px-3 py-3">{t.strategyVersionCode||'Unassigned legacy'}</td><td className="px-3 py-3">{t.direction}</td><td className="px-3 py-3">{t.signalStatus||'executed'}</td><td className={`px-3 py-3 font-black ${btNum(t.netR)>=0?'text-emerald-400':'text-rose-400'}`}>{t.netR!==null&&t.netR!==undefined&&String(t.netR)!==''&&Number.isFinite(Number(t.netR))?btSignedR(Number(t.netR)):'—'}</td><td className="px-3 py-3">{t.outcome}</td><td className="px-3 py-3">{t.sampleType==='out_of_sample'?'Out-of-sample':'Development'}</td><td className="px-3 py-3"><div className="flex gap-2"><button onClick={()=>setDetailTrade(t)} className="text-slate-400 font-bold">View</button><button onClick={()=>openEditTrade(t)} className="text-indigo-400 font-bold">Edit</button><button onClick={()=>deleteTrade(t)} className="text-rose-400 font-bold">Delete</button></div></td></tr>)}{!pagedJournal.length&&<tr><td colSpan="10" className={`p-10 text-center ${muted}`}>No trades match these filters. Add a trade or adjust the filters.</td></tr>}</tbody></table></div>
+            <div className="flex justify-end gap-2"><button disabled={journalPage<=1} onClick={()=>setJournalPage(p=>p-1)} className={`px-3 py-2 rounded-lg border text-xs disabled:opacity-30 ${darkCard}`}>Previous</button><span className={`px-3 py-2 text-xs ${muted}`}>Page {journalPage} / {Math.max(1,Math.ceil(sortedFiltered.filter(t=>!journalSearch||`${t._id} ${t.pair} ${t.strategyVersionCode} ${t.note||''}`.toLowerCase().includes(journalSearch.toLowerCase())).length/25))}</span><button disabled={journalPage>=Math.ceil(sortedFiltered.filter(t=>!journalSearch||`${t._id} ${t.pair} ${t.strategyVersionCode} ${t.note||''}`.toLowerCase().includes(journalSearch.toLowerCase())).length/25)} onClick={()=>setJournalPage(p=>p+1)} className={`px-3 py-2 rounded-lg border text-xs disabled:opacity-30 ${darkCard}`}>Next</button></div>
+        </>}
+        {view==='bt-versions' && <>
+            <div className="flex justify-end"><button onClick={()=>openVersion()} className="px-4 py-2.5 rounded-xl bg-indigo-500 text-white text-xs font-extrabold">+ Add strategy version</button></div>
+            <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-4">{versionStatsAll.map(({version:v,stats:s,rows})=><div key={v._id} className={`rounded-2xl border p-5 space-y-3 transition-all duration-200 hover:-translate-y-1 hover:shadow-xl ${darkCard}`}><div className="flex justify-between gap-3"><div><div className="text-[10px] uppercase font-black tracking-widest text-indigo-400">{v.code}</div><div className="font-extrabold mt-1">{v.name}</div></div><span className={`text-[9px] uppercase font-black rounded-full px-2 py-1 h-fit ${v.status==='active'?'bg-emerald-500/10 text-emerald-400':v.status==='archived'?'bg-slate-500/10 text-slate-400':'bg-amber-500/10 text-amber-400'}`}>{v.locked?'locked':v.status}</span></div><p className={`text-xs leading-relaxed ${muted}`}>{v.description||v.testName}</p>{v.locked&&<div className="text-[11px] rounded-xl p-3 bg-amber-500/10 text-amber-400 font-bold">🔒 Locked — finish {v.blockedBy} first.</div>}{v.status==='completed'&&<div className="text-[11px] rounded-xl p-3 bg-emerald-500/10 text-emerald-400 font-bold">✓ Completed{v.completedAt?` · ${String(v.completedAt).slice(0,10)}`:''} · {v.executedCount||0} executed trade(s)</div>}<div className={`text-[11px] p-3 rounded-xl ${isDark?'bg-black/20':'bg-slate-50'}`}><b>Frozen rule:</b> {v.rules||'No rule description yet.'}</div><div className="grid grid-cols-3 gap-2">{[['Trades',s.total],['Win rate',`${s.winRate.toFixed(1)}%`],['PF',s.profitFactor===null?'—':Number.isFinite(s.profitFactor)?s.profitFactor.toFixed(2):'∞'],['Expectancy',btSignedR(s.expectancy)],['Realized R',btSignedR(s.netR)],['Max DD',`-${s.maxDD.toFixed(2)}R`]].map(([k,val])=><div key={k} className={`rounded-lg p-2 ${isDark?'bg-white/5':'bg-slate-50'}`}><div className={`text-[9px] ${muted}`}>{k}</div><div className="text-xs font-black mt-1">{val}</div></div>)}</div><div className="flex flex-wrap gap-3 pt-1"><button onClick={()=>openVersion(v)} className="text-indigo-400 text-xs font-bold">Edit</button><button onClick={()=>duplicateVersion(v)} className="text-indigo-400 text-xs font-bold">Duplicate</button>{v.status==='active'&&!v.locked&&<button onClick={()=>setVersionStatus(v,'completed')} className="text-emerald-400 text-xs font-bold">✓ Mark as completed</button>}{v.status==='completed'&&<button onClick={()=>setVersionStatus(v,'active')} className="text-amber-400 text-xs font-bold">Reopen</button>}{v.status!=='archived'&&<button onClick={()=>archiveVersion(v)} className="text-rose-400 text-xs font-bold">Archive</button>}</div></div>)}</div>
+        </>}
+        {view==='bt-compare' && <>
+            {filterBar}
+            <div className={`rounded-2xl border p-4 ${darkCard}`}><div className="flex flex-wrap items-center justify-between gap-3"><div><div className="font-extrabold text-sm">Side-by-side strategy comparison</div><p className={`text-xs mt-1 ${muted}`}>Compare equivalent date ranges and market conditions. No automatic winner is selected.</p></div><select className={`${inputCls} max-w-[220px]`} value={sortMetric} onChange={e=>setSortMetric(e.target.value)}><option value="expectancy">Sort by expectancy</option><option value="profitFactor">Sort by profit factor</option><option value="netR">Sort by net R</option><option value="maxDD">Sort by drawdown (low first)</option><option value="total">Sort by sample size</option></select></div></div>
+            <div className={`overflow-x-auto rounded-2xl border ${darkCard}`}><table className="w-full min-w-[1100px] text-xs text-left"><thead className={isDark?'bg-white/5 text-slate-400':'bg-slate-50 text-slate-500'}><tr>{['Rank','Version','Trades','Win %','PF','Expectancy R','Realized R','Max DD R','Avg R','Longest loss streak','Avg win R','Avg loss R','OOS trades','OOS expectancy'].map(h=><th key={h} className="px-3 py-3 font-extrabold">{h}</th>)}</tr></thead><tbody>{[...versionStats].sort((a,b)=>sortMetric==='maxDD'?a.stats.maxDD-b.stats.maxDD:(b.stats[sortMetric]??-Infinity)-(a.stats[sortMetric]??-Infinity)).map(({version:v,stats:s,rows},rank)=>{const oos=btStats(rows.filter(t=>t.sampleType==='out_of_sample'));return <tr key={v._id} className={`border-t ${isDark?'border-white/5':'border-slate-100'}`}><td className="px-3 py-3 font-black text-indigo-400">{rank+1}</td><td className="px-3 py-3 font-extrabold">{v.code}<div className={muted}>{v.testName}</div></td><td className="px-3 py-3">{s.total} {s.total<100&&<span className="text-amber-400">· limited</span>}</td><td className="px-3 py-3">{s.winRate.toFixed(1)}%</td><td className="px-3 py-3">{s.profitFactor===null?'—':Number.isFinite(s.profitFactor)?s.profitFactor.toFixed(2):'∞'}</td><td className="px-3 py-3">{btSignedR(s.expectancy)}</td><td className="px-3 py-3">{btSignedR(s.netR)}</td><td className="px-3 py-3">-{s.maxDD.toFixed(2)}R</td><td className="px-3 py-3">{btSignedR(s.averageR)}</td><td className="px-3 py-3">{s.longestLoss}</td><td className="px-3 py-3">{btSignedR(s.avgWinR)}</td><td className="px-3 py-3">-{s.avgLossR.toFixed(2)}R</td><td className="px-3 py-3">{oos.total}</td><td className="px-3 py-3">{oos.total?btSignedR(oos.expectancy):'No OOS data'}</td></tr>})}</tbody></table></div>
+            <BacktestChart title="Realized R by Version" subtitle="Descriptive comparison only; sample size and drawdown matter." labels={versionStats.map(x=>x.version.code)} datasets={[{label:'Realized R',data:versionStats.map(x=>x.stats.netR)}]} isDark={isDark}/>
+        </>}
+        {view==='bt-risk' && <>
+            {filterBar}
+            {!filters.versionId && <div className={`rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-300`}>Select one strategy version to review its risk rules. Version records are never combined in this monitor.</div>}
+            <div className="grid grid-cols-2 xl:grid-cols-3 gap-3">{statTile('Today trades',todayRows.length,'Maximum 2 per day',todayRows.length>2?'bad':'neutral')}{statTile('Today net R',btSignedR(todayRows.reduce((s,t)=>s+btNum(t.netR),0)),'Sum of recorded trades')}{statTile('Today account change',`${todayAccountChange>=0?'+':''}${todayAccountChange.toFixed(2)}%`,'Approx. sum of risk % × net R')}{statTile('Daily risk usage',`${todayRiskUsage.toFixed(2)}%`,'Shared risk groups counted once')}{statTile('Current losing streak',`${allStats.currentLossStreak}`,'Consecutive losses at the end of the trade sequence',allStats.currentLossStreak>=2?'bad':'neutral')}{statTile('Standard risk / trade','1.00%','Configured strategy risk')}{statTile('Current drawdown',`-${allStats.currentDD.toFixed(2)}R`,'Current distance below equity peak')}</div>
+            <div className={`rounded-2xl border p-4 ${darkCard}`}><div className="font-extrabold text-sm">Configured research rules</div><div className={`grid md:grid-cols-2 gap-2 mt-3 text-xs ${muted}`}><div>• Standard risk: 0.5% per trade</div><div>• Maximum 2 trades per day</div><div>• First trade win → stop for the day</div><div>• First trade loss → second valid setup only</div><div>• Minimum planned RR: 1:2</div><div>• London: 03:00–04:00 New York time</div><div>• New York AM: 10:00–11:00 New York time</div><div>• All historical violations remain recordable and are flagged.</div></div></div>
+            <div className={`rounded-2xl border p-4 ${darkCard}`}><div className="flex items-center justify-between"><div className="font-extrabold text-sm">Detected rule violations</div><span className="text-xs font-black text-rose-400">{violations.length} flags</span></div>{violations.length?<div className="mt-3 space-y-2 max-h-[520px] overflow-auto">{violations.map((v,i)=><div key={`${v.id}-${i}`} className="flex gap-3 rounded-xl border border-amber-500/20 bg-amber-500/5 p-3 text-xs"><span className="text-amber-400">⚠</span><div><div className="font-bold">{v.date} · BT-{String(v.id).slice(-6)}</div><div className={muted}>{v.message}</div></div></div>)}</div>:<div className="py-10 text-center text-xs text-emerald-400">No rule violations detected in the recorded backtest trades.</div>}</div>
+        </>}
+        {view==='bt-import' && <>
+            <div className="grid xl:grid-cols-2 gap-4">
+                <div className={`rounded-2xl border p-5 space-y-4 ${darkCard}`}><div className="font-extrabold">Import a version worksheet CSV</div><p className={`text-xs ${muted}`}>Open your Excel workbook, choose one V1–V8 worksheet, and save that sheet as CSV UTF-8. Then upload it here. The selected version is used when the CSV does not contain a version code.</p><select className={inputCls} value={importVersionId} onChange={e=>setImportVersionId(e.target.value)}><option value="">Choose version for this CSV…</option>{versions.map(v=><option key={v._id} value={v._id}>{v.code} — {v.testName}</option>)}</select><input type="file" accept=".csv,text/csv" className={`${inputCls} file:mr-3 file:rounded-lg file:border-0 file:bg-indigo-500 file:px-3 file:py-2 file:text-white`} onChange={e=>onImportFile(e.target.files?.[0])}/>{importName&&<div className={`text-xs ${muted}`}>Selected: {importName}</div>}{importResult&&<div className="rounded-xl bg-indigo-500/10 border border-indigo-500/20 p-3 text-xs">{importResult.parsed!==undefined?`${importResult.ready} ready of ${importResult.parsed} parsed rows (${importResult.invalid} need review).`:`Imported ${importResult.imported||0}; duplicates skipped ${importResult.duplicates||0}; errors ${(importResult.errors||[]).length}.`}</div>}{importRows.length>0&&<div className="overflow-x-auto rounded-xl border border-white/10"><table className="w-full text-[10px]"><thead><tr className={muted}>{['Date','Pair','Session','Version','R:R (auto)','Result'].map(h=><th key={h} className="p-2 text-left">{h}</th>)}</tr></thead><tbody>{importRows.slice(0,5).map((r,i)=><tr key={i} className="border-t border-white/5"><td className="p-2">{r.date}</td><td className="p-2">{r.pair}</td><td className="p-2">{r.session}</td><td className="p-2">{r.strategyVersionCode}</td><td className="p-2">Auto from prices</td><td className="p-2">{r.outcome}</td></tr>)}</tbody></table>{importRows.length>5&&<div className={`p-2 ${muted}`}>Showing first 5 of {importRows.length} validated rows.</div>}</div>}<button disabled={!importRows.length||saving} onClick={importCsv} className="px-4 py-2.5 rounded-xl bg-emerald-500 text-slate-950 font-extrabold text-xs disabled:opacity-40">{saving?'Importing…':`Import ${importRows.length} validated rows`}</button>{importResult?.errors?.length>0&&<div className="text-xs text-rose-400 space-y-1">{importResult.errors.slice(0,10).map((x,i)=><div key={i}>{x}</div>)}</div>}</div>
+                <div className={`rounded-2xl border p-5 space-y-3 ${darkCard}`}><div className="font-extrabold">Export records</div><p className={`text-xs ${muted}`}>CSV files open directly in Excel. Exports use the currently selected dashboard filters when you choose the filtered export button.</p><button onClick={()=>exportRows(trades,'all')} className="w-full rounded-xl border px-4 py-3 text-left text-xs font-bold">Download all backtest trades CSV <span className={muted}>({trades.length} records)</span></button>{versions.map(v=><button key={v._id} onClick={()=>exportRows(trades.filter(t=>t.strategyVersionId===String(v._id)),v.code.toLowerCase())} className="w-full rounded-xl border px-4 py-3 text-left text-xs font-bold">Export {v.code} <span className={muted}>({trades.filter(t=>t.strategyVersionId===String(v._id)).length} trades)</span></button>)}</div>
+            </div>
+            <div className={`rounded-2xl border p-4 ${darkCard}`}><div className="font-extrabold text-sm">Import safety</div><p className={`text-xs mt-2 ${muted}`}>Rows are previewed before import. The server validates the selected strategy version and required fields, detects matching records using a fingerprint, skips duplicates and never updates existing trades during import. The original workbook is not modified.</p></div>
+        </>}
+        </>}
+
+        {formOpen && <div className="fixed inset-0 z-[100] bg-black/70 backdrop-blur-sm flex items-start justify-center p-3 md:p-6 overflow-y-auto"><form onSubmit={saveTrade} className={`w-full max-w-5xl rounded-3xl border shadow-2xl p-5 md:p-7 my-4 space-y-5 ${darkCard}`}><div className="flex items-center justify-between"><div><div className="text-[10px] uppercase tracking-widest font-black text-indigo-400">Backtest trade record</div><h3 className="text-xl font-black mt-1">{editingId?'Edit trade':'Add trade'}</h3></div><button type="button" onClick={closeForm} className={`rounded-xl border px-3 py-2 text-xs ${darkCard}`}>Close</button></div>
+            <div><div className="text-xs font-extrabold mb-3">01 · Basic information</div><div className="grid grid-cols-2 md:grid-cols-4 gap-3"><label className="text-[10px] font-bold">Trade date<input required type="date" className={inputCls} value={form.date||''} onChange={e=>updateForm('date',e.target.value)}/></label><label className="text-[10px] font-bold">Currency pair<select className={inputCls} value={form.pair||'GBPUSD'} onChange={e=>updateForm('pair',e.target.value)}><option>GBPUSD</option><option>EURUSD</option></select></label><label className="text-[10px] font-bold">Session<select className={inputCls} value={form.session||'London'} onChange={e=>updateForm('session',e.target.value)}><option>London</option><option>New York AM</option></select></label><label className="text-[10px] font-bold">Entry time (NY)<input required type="time" className={inputCls} value={form.entryTimeNY||''} onChange={e=>updateForm('entryTimeNY',e.target.value)}/></label><label className="text-[10px] font-bold col-span-2">Strategy version<select required disabled={!!editingId} className={inputCls} value={form.strategyVersionId||''} onChange={e=>updateForm('strategyVersionId',e.target.value)}><option value="">Select version…</option>{versions.filter(v=>v._id===form.strategyVersionId||v.status==='active'||v.status==='completed').map(v=><option key={v._id} value={v._id} disabled={v._id!==form.strategyVersionId&&(v.locked||v.status!=='active')}>{v.code} · {v.testName}{v.locked?` — 🔒 finish ${v.blockedBy} first`:v.status==='completed'?' — ✓ completed':''}</option>)}</select></label><label className="text-[10px] font-bold">Direction<select className={inputCls} value={form.direction||'BUY'} onChange={e=>updateForm('direction',e.target.value)}><option value="BUY">Buy</option><option value="SELL">Sell</option></select></label><label className="text-[10px] font-bold">Signal status<select className={inputCls} value={form.signalStatus||'executed'} onChange={e=>updateForm('signalStatus',e.target.value)}><option value="executed">Executed</option><option value="skipped">Skipped</option><option value="expired">Expired</option><option value="unfilled">Unfilled</option><option value="invalid">Invalid</option></select></label><label className="text-[10px] font-bold">Sample segment<select className={inputCls} value={form.sampleType||'development'} onChange={e=>updateForm('sampleType',e.target.value)}><option value="development">Development</option><option value="out_of_sample">Out-of-sample</option></select></label><label className="text-[10px] font-bold">HTF bias<select className={inputCls} value={form.htfBias||''} onChange={e=>updateForm('htfBias',e.target.value)}><option value="">Not recorded</option><option>Bullish</option><option>Bearish</option><option>Neutral</option></select></label><label className="text-[10px] font-bold">Entry timeframe<input className={inputCls} value={form.entryTimeframe||'M1'} onChange={e=>updateForm('entryTimeframe',e.target.value)}/></label><label className="text-[10px] font-bold">Confirmation timeframe<input className={inputCls} value={form.confirmationTimeframe||'M5 / M15'} onChange={e=>updateForm('confirmationTimeframe',e.target.value)}/></label><label className="text-[10px] font-bold">Higher timeframe<input className={inputCls} value={form.higherTimeframe||'H4'} onChange={e=>updateForm('higherTimeframe',e.target.value)}/></label><label className="text-[10px] font-bold">Day type<input className={inputCls} value={form.dayType||''} onChange={e=>updateForm('dayType',e.target.value)} placeholder="e.g. Trending / Ranging"/></label><label className="text-[10px] font-bold col-span-2">Liquidity reference<input className={inputCls} value={form.liquidityRef||''} onChange={e=>updateForm('liquidityRef',e.target.value)} placeholder="Asia High, PDH, PDL…"/></label></div></div>
+            <div><div className="text-xs font-extrabold mb-3">02 · {formVersion?.code||'Version'} confirmation checklist</div>{(formVersion?.rules||form.strategyRulesSnapshot)&&<div className={`text-[11px] rounded-xl p-3 mb-3 ${isDark?'bg-indigo-500/10 text-indigo-200':'bg-indigo-50 text-indigo-800'}`}><b>Frozen rules for {formVersion?.code||'this version'}:</b> {(editingId&&form.strategyRulesSnapshot)||formVersion?.rules}</div>}<div className="grid grid-cols-2 md:grid-cols-4 gap-2">{BT_CHECKLIST.filter(([key])=>formRequired.includes(key)).map(([key,label])=><label key={key} className={`flex items-center gap-2 rounded-xl border p-3 text-xs ${isDark?'border-white/10 bg-white/[.03]':'border-slate-200 bg-slate-50'}`}><input type="checkbox" checked={!!form.ictChecklist?.[key]} onChange={e=>setForm(p=>({...p,ictChecklist:{...(p.ictChecklist||{}),[key]:e.target.checked}}))}/>{label}</label>)}</div><label className="flex items-center gap-2 mt-3 text-xs"><input type="checkbox" checked={form.setupValid!==false} onChange={e=>updateForm('setupValid',e.target.checked)}/> Setup was valid (used to assess second-trade rule)</label></div>
+            <div><div className="text-xs font-extrabold mb-3">03 · Trade prices & automatic calculations</div><div className="grid grid-cols-2 md:grid-cols-4 gap-3">{[['entryPrice','Entry price'],['slPrice','Stop price'],['tpPrice','Take-profit price'],['exitPrice','Exit price']].map(([key,label])=><label key={key} className="text-[10px] font-bold">{label}<input required={form.signalStatus==='executed'} type="number" min="0" step="any" className={inputCls} value={form[key]??''} onChange={e=>updateForm(key,e.target.value)} placeholder="0.00000"/></label>)}<label className="text-[10px] font-bold">Risk per trade (%)<input required type="number" min="0.01" max="100" step="0.01" className={inputCls} value={form.riskPct??'1'} onChange={e=>updateForm('riskPct',e.target.value)}/></label>{(()=>{const c=btCalculateR(form);const riskCash=Number(accountBalance||0)*Number(form.riskPct||0)/100;const pnl=c.realizedR===null?null:riskCash*c.realizedR;return <><div className={`rounded-xl border p-3 ${isDark?'border-white/10 bg-white/5':'border-slate-200 bg-slate-50'}`}><div className="text-[10px] font-bold text-slate-400">Risk amount · Auto</div><div className="text-lg font-black mt-1">{btMoney(riskCash)}</div></div><div className={`rounded-xl border p-3 ${isDark?'border-indigo-400/20 bg-indigo-500/10':'border-indigo-100 bg-indigo-50'}`}><div className="text-[10px] font-bold text-slate-400">Planned R:R · Auto</div><div className="text-lg font-black mt-1">{c.plannedR===null?'—':`1:${c.plannedR.toFixed(2)}`}</div></div><div className={`rounded-xl border p-3 ${isDark?'border-emerald-400/20 bg-emerald-500/10':'border-emerald-100 bg-emerald-50'}`}><div className="text-[10px] font-bold text-slate-400">Realized R · Auto</div><div className="text-lg font-black mt-1">{c.realizedR===null?'—':`${c.realizedR>=0?'+':''}${c.realizedR.toFixed(2)}R`}</div></div><div className={`rounded-xl border p-3 ${isDark?'border-white/10 bg-white/5':'border-slate-200 bg-slate-50'}`}><div className="text-[10px] font-bold text-slate-400">Estimated P/L · Auto</div><div className={`text-lg font-black mt-1 ${pnl===null?'':pnl>=0?'text-emerald-500':'text-rose-500'}`}>{pnl===null?'—':btMoney(pnl)}</div><div className="text-[9px] mt-1 text-slate-400">Based on current backtest balance and risk %</div></div><div className={`rounded-xl border p-3 ${isDark?'border-white/10 bg-white/5':'border-slate-200 bg-slate-50'}`}><div className="text-[10px] font-bold text-slate-400">Trade result · Auto</div><div className="text-sm font-black mt-1">{c.outcome}</div></div></>})()}{formRequired.includes('fvgEntryLocation')&&<label className="text-[10px] font-bold">FVG entry location<input className={inputCls} value={form.fvgEntryLocation||''} onChange={e=>updateForm('fvgEntryLocation',e.target.value)} placeholder="Near edge / 50% / OTE overlap…"/></label>}<label className="text-[10px] font-bold">Shared risk group<input className={inputCls} value={form.riskGroupId||''} onChange={e=>updateForm('riskGroupId',e.target.value)} placeholder="Same SMT event ID (optional)"/></label><label className="text-[10px] font-bold">Entry type<select className={inputCls} value={form.entryType||'Limit'} onChange={e=>updateForm('entryType',e.target.value)}><option>Limit</option><option>Market</option><option>Stop</option><option>Other</option></select></label>{formRequired.includes('fvgFormation')&&<label className="text-[10px] font-bold">FVG type<select className={inputCls} value={form.fvgType||''} onChange={e=>updateForm('fvgType',e.target.value)}><option value="">Not recorded</option><option>Bullish</option><option>Bearish</option><option>IFVG</option></select></label>}{formRequired.includes('fvgFormation')&&<label className="text-[10px] font-bold">FVG fresh?<select className={inputCls} value={form.fvgFresh||''} onChange={e=>updateForm('fvgFresh',e.target.value)}><option value="">Not recorded</option><option>YES</option><option>NO</option><option>NA</option></select></label>}<label className="text-[10px] font-bold">Setup grade<select className={inputCls} value={form.setupGrade||''} onChange={e=>updateForm('setupGrade',e.target.value)}><option value="">Not graded</option><option>A+</option><option>A</option><option>B</option><option>C</option></select></label></div><p className={`text-[10px] mt-2 ${muted}`}>P/L and R:R are calculated from Entry, Stop, Take-profit and Exit prices. Risk cash is calculated from your editable backtest balance and risk percentage.</p></div>
+            <div><div className="text-xs font-extrabold mb-3">04 · Journal</div><div className="grid md:grid-cols-2 gap-3"><label className="text-[10px] font-bold">Trade reasoning<textarea rows="3" className={inputCls} value={form.tradeReasoning||''} onChange={e=>updateForm('tradeReasoning',e.target.value)}/></label><label className="text-[10px] font-bold">Lessons learned<textarea rows="3" className={inputCls} value={form.lessonsLearned||''} onChange={e=>updateForm('lessonsLearned',e.target.value)}/></label><label className="text-[10px] font-bold">Mistakes (comma separated)<input className={inputCls} value={Array.isArray(form.mistakes)?form.mistakes.join(', '):(form.mistakes||'')} onChange={e=>updateForm('mistakes',e.target.value)}/></label><label className="text-[10px] font-bold">Screenshot URL (optional)<input className={inputCls} value={form.screenshotUrl||''} onChange={e=>updateForm('screenshotUrl',e.target.value)} placeholder="https://…"/></label>{[['before','Before image (setup / entry)',beforeFiles],['after','After image (result)',afterFiles]].map(([kind,label,files])=><div key={kind} className={`md:col-span-1 rounded-xl border p-3 ${isDark?'border-white/10 bg-white/[.03]':'border-slate-200 bg-slate-50'}`}><div className="text-[10px] font-bold mb-2">{label}</div><label className="inline-block cursor-pointer px-3 py-2 rounded-lg bg-indigo-500 text-white text-[11px] font-extrabold">+ Upload image(s)<input type="file" accept="image/*" multiple className="hidden" onChange={e=>{addImages(kind,e.target.files);e.target.value='';}}/></label><span className={`ml-2 text-[10px] ${muted}`}>max 10 · 10 MB each</span><div className="flex flex-wrap gap-2 mt-3">{existingImgs[kind].filter(u=>!removeImgs.includes(u)).map(u=><div key={u} className="relative"><a href={u} target="_blank" rel="noreferrer"><img src={u} alt={kind} className="h-20 w-28 object-cover rounded-lg border border-white/10"/></a><button type="button" onClick={()=>setRemoveImgs(p=>[...p,u])} className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-rose-500 text-white text-[10px] font-black">×</button></div>)}{files.map((f,i)=><div key={f.name+i} className="relative"><img src={URL.createObjectURL(f)} alt={f.name} className="h-20 w-28 object-cover rounded-lg border border-indigo-400/40"/><button type="button" onClick={()=>(kind==='before'?setBeforeFiles:setAfterFiles)(p=>p.filter((_,j)=>j!==i))} className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-rose-500 text-white text-[10px] font-black">×</button></div>)}</div></div>)}<label className="text-[10px] font-bold md:col-span-2">Notes<textarea rows="2" className={inputCls} value={form.note||''} onChange={e=>updateForm('note',e.target.value)}/></label></div></div>
+            <div className="flex flex-wrap justify-end gap-2"><button type="button" onClick={closeForm} className={`px-4 py-2.5 rounded-xl border text-xs font-bold ${darkCard}`}>Cancel</button><button disabled={saving} className="px-5 py-2.5 rounded-xl bg-emerald-500 text-slate-950 text-xs font-extrabold disabled:opacity-50">{saving?'Saving…':editingId?'Save changes':'Save trade'}</button></div>
+        </form></div>}
+        {detailTrade && <div className="fixed inset-0 z-[100] bg-black/70 backdrop-blur-sm flex items-center justify-center p-3"><div className={`w-full max-w-3xl max-h-[90vh] overflow-y-auto rounded-3xl border p-5 md:p-7 space-y-4 ${darkCard}`}><div className="flex items-center justify-between"><div><div className="text-[10px] uppercase tracking-widest font-black text-indigo-400">Trade detail · BT-{String(detailTrade._id).slice(-6)}</div><h3 className="text-xl font-black mt-1">{detailTrade.pair || detailTrade.pairDirection} · {detailTrade.direction || '—'}</h3></div><button onClick={()=>setDetailTrade(null)} className="rounded-xl border px-3 py-2 text-xs">Close</button></div><div className="grid grid-cols-2 md:grid-cols-4 gap-2">{[['Date',detailTrade.date],['Session',detailTrade.session],['NY time',detailTrade.entryTimeNY||'—'],['Version',detailTrade.strategyVersionNameSnapshot||detailTrade.strategyVersionCode||'Unassigned legacy'],['Realized R',detailTrade.actualR===null||detailTrade.actualR===undefined?'—':btSignedR(btNum(detailTrade.actualR))],['Result',detailTrade.outcome],['Risk',detailTrade.riskPct===null||detailTrade.riskPct===undefined?'—':`${detailTrade.riskPct}%`],['Signal',detailTrade.signalStatus||'executed'],['Sample',detailTrade.sampleType==='out_of_sample'?'Out-of-sample':'Development']].map(([k,v])=><div key={k} className={`rounded-xl p-3 ${isDark?'bg-white/5':'bg-slate-50'}`}><div className={`text-[9px] uppercase font-bold ${muted}`}>{k}</div><div className="text-xs font-extrabold mt-1">{v||'—'}</div></div>)}</div><div><div className="text-xs font-extrabold mb-2">Strategy rules snapshot</div><p className={`text-xs mb-3 whitespace-pre-wrap ${muted}`}>{detailTrade.strategyRulesSnapshot||'No frozen rule snapshot stored for this legacy record.'}</p><div className="text-xs font-extrabold mb-2">ICT checklist</div><div className="grid grid-cols-2 md:grid-cols-3 gap-2">{BT_CHECKLIST.map(([k,label])=><div key={k} className={`rounded-lg p-2 text-[10px] ${detailTrade.ictChecklist?.[k]===true?'bg-emerald-500/10 text-emerald-400':detailTrade.ictChecklist?.[k]===false?'bg-rose-500/10 text-rose-400':isDark?'bg-white/5 text-slate-500':'bg-slate-100 text-slate-500'}`}>{label}: {detailTrade.ictChecklist?.[k]===true?'Confirmed':detailTrade.ictChecklist?.[k]===false?'Not confirmed':'Not recorded'}</div>)}</div></div><div className="grid md:grid-cols-2 gap-3 text-xs"><div><b>Trade reasoning</b><p className={`mt-1 whitespace-pre-wrap ${muted}`}>{detailTrade.tradeReasoning||'—'}</p></div><div><b>Lessons learned</b><p className={`mt-1 whitespace-pre-wrap ${muted}`}>{detailTrade.lessonsLearned||'—'}</p></div><div><b>Mistakes</b><p className={`mt-1 ${muted}`}>{(detailTrade.mistakes||[]).join(', ')||'—'}</p></div><div><b>Notes</b><p className={`mt-1 whitespace-pre-wrap ${muted}`}>{detailTrade.note||'—'}</p></div></div>{[['Before image',detailTrade.beforeCharts],['After image',detailTrade.afterCharts]].map(([t,list])=>(list&&list.length>0)?<div key={t}><div className="text-xs font-extrabold mb-2">{t}</div><div className="flex flex-wrap gap-2">{list.map(u=><a key={u} href={u} target="_blank" rel="noreferrer"><img src={u} alt={t} className="max-h-60 rounded-xl border border-white/10 object-contain"/></a>)}</div></div>:null)}{detailTrade.screenshotUrl&&!(detailTrade.beforeCharts||[]).includes(detailTrade.screenshotUrl)&&!(detailTrade.afterCharts||[]).includes(detailTrade.screenshotUrl)&&<div><div className="text-xs font-extrabold mb-2">Screenshot</div><a href={detailTrade.screenshotUrl} target="_blank" rel="noreferrer" className="text-indigo-400 text-xs underline">Open screenshot</a><img src={detailTrade.screenshotUrl} alt="Backtest chart screenshot" className="mt-2 max-h-80 rounded-xl border border-white/10 object-contain"/></div>}<div className="flex justify-end"><button onClick={()=>{const t=detailTrade;setDetailTrade(null);openEditTrade(t);}} className="px-4 py-2 rounded-xl bg-indigo-500 text-white text-xs font-extrabold">Edit trade</button></div></div></div>}
+        {versionOpen && <div className="fixed inset-0 z-[100] bg-black/70 backdrop-blur-sm flex items-center justify-center p-3"><form onSubmit={saveVersion} className={`w-full max-w-2xl rounded-3xl border p-5 md:p-7 space-y-4 ${darkCard}`}><div className="flex items-center justify-between"><h3 className="text-lg font-black">{editingVersionId?'Edit strategy version':'Create strategy version'}</h3><button type="button" onClick={()=>setVersionOpen(false)} className="text-xs">Close</button></div><div className="grid md:grid-cols-2 gap-3">{!editingVersionId&&<label className="text-[10px] font-bold">Version code<input required className={inputCls} value={versionDraft.code} onChange={e=>setVersionDraft(p=>({...p,code:e.target.value.toUpperCase()}))} placeholder="V9_MY_FILTER"/></label>}<label className="text-[10px] font-bold">Version name<input required className={inputCls} value={versionDraft.name} onChange={e=>setVersionDraft(p=>({...p,name:e.target.value}))}/></label><label className="text-[10px] font-bold">Test name<input className={inputCls} value={versionDraft.testName} onChange={e=>setVersionDraft(p=>({...p,testName:e.target.value}))}/></label><label className="text-[10px] font-bold">Status<select className={inputCls} value={versionDraft.status} onChange={e=>setVersionDraft(p=>({...p,status:e.target.value}))}><option value="active">Active</option><option value="inactive">Inactive</option><option value="archived">Archived</option><option value="completed">Completed</option></select></label></div><label className="block text-[10px] font-bold">Description<textarea rows="2" className={inputCls} value={versionDraft.description} onChange={e=>setVersionDraft(p=>({...p,description:e.target.value}))}/></label><label className="block text-[10px] font-bold">Frozen strategy rules<textarea required rows="4" className={inputCls} value={versionDraft.rules} onChange={e=>setVersionDraft(p=>({...p,rules:e.target.value}))}/></label><div><div className="text-[10px] font-bold mb-2">Required checklist items</div><div className="grid grid-cols-2 gap-2">{BT_CHECKLIST.map(([key,label])=><label key={key} className="flex gap-2 text-xs"><input type="checkbox" checked={versionDraft.requiredChecklist.includes(key)} onChange={e=>setVersionDraft(p=>({...p,requiredChecklist:e.target.checked?[...p.requiredChecklist,key]:p.requiredChecklist.filter(x=>x!==key)}))}/>{label}</label>)}</div></div><div className="flex justify-end gap-2"><button type="button" onClick={()=>setVersionOpen(false)} className={`px-4 py-2 rounded-xl border text-xs ${darkCard}`}>Cancel</button><button disabled={saving} className="px-4 py-2 rounded-xl bg-indigo-500 text-white text-xs font-extrabold">{saving?'Saving…':'Save version'}</button></div></form></div>}
+    </div>;
+}
+
 
 function MintPipApp() {
     const [activeDatabase, setActiveDatabase] = useState('live'); // 'live' kinva 'backtest'
@@ -3613,6 +4210,19 @@ function MintPipApp() {
     const bootDone = (dataReady && accountsReady && minDone) || failsafe;
     // Funded accounts (stored in MongoDB via /api/accounts)
     const [legacyCount, setLegacyCount] = useState(0);
+    const [backtestBalance, setBacktestBalance] = useState(10000);
+    const [backtestBalanceDraft, setBacktestBalanceDraft] = useState('10000');
+    const [backtestBalanceSaving, setBacktestBalanceSaving] = useState(false);
+    const [btVersions, setBtVersions] = useState([]), [btScopeId, setBtScopeId] = useState(''), [btNewTradeSignal, setBtNewTradeSignal] = useState(0);
+    const [btSummary, setBtSummary] = useState({ initial: 10000, current: 10000, pnl: 0, count: 0 });
+    // The version the user is working on now = first active version that is not locked (V1 until it is completed, then V2, ...)
+    const btCurrentVersion = btVersions.find(v => v.status === 'active' && !v.locked) || [...btVersions].reverse().find(v => v.status === 'completed') || null;
+    const btEffectiveScope = btVersions.length ? (btScopeId || (btCurrentVersion ? btCurrentVersion._id : 'all')) : 'all';
+    const btScopeRef = useRef('all'); btScopeRef.current = btEffectiveScope;
+    const loadBtVersions = async () => { try { const r = await fetch(`${API_BASE}/api/backtest/versions`); const d = await r.json(); if (r.ok && Array.isArray(d.data)) setBtVersions(d.data); } catch (e) { /* the workspace shows its own error */ } };
+    const onBtChanged = () => { loadBtVersions(); if (fetchTradesRef.current) fetchTradesRef.current(true); };
+    useEffect(() => { fetch(`${API_BASE}/api/backtest/settings`).then(r=>r.json()).then(d=>{ const v=Number(d?.data?.initialBalance); if(Number.isFinite(v)&&v>0){setBacktestBalance(v);setBacktestBalanceDraft(String(v));} }).catch(()=>{}); }, []);
+    const saveBacktestBalance = async () => { const v=Number(backtestBalanceDraft); if(!Number.isFinite(v)||v<=0){showToast('Enter a valid Backtest account balance.','error');return;} setBacktestBalanceSaving(true); try { const r=await fetch(`${API_BASE}/api/backtest/settings`,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({initialBalance:v})}); const d=await r.json(); if(!r.ok)throw new Error(d.error||'Could not save balance.'); setBacktestBalance(Number(d.data.initialBalance));setBacktestBalanceDraft(String(d.data.initialBalance));showToast('Backtest account balance updated.','success'); } catch(e){showToast(e.message,'error');} finally{setBacktestBalanceSaving(false);} };
     const rawDocsRef = useRef(null);
     const accountTradesById = useMemo(() => {
         const raw = rawDocsRef.current;
@@ -3623,14 +4233,15 @@ function MintPipApp() {
             if (!id) return;
             const profit = Number(item.profitAmount) || 0;
             const loss = Number(item.lossAmount) || 0;
-            const pnl = profit > 0 ? profit : loss > 0 ? -Math.abs(loss) : 0;
+            const accK = centK(accounts.find(a => String(a.id) === id));
+            const pnl = (profit > 0 ? profit : loss > 0 ? -Math.abs(loss) : 0) * accK;
             const outcome = item.outcome || (pnl >= 0 ? 'Win' : 'Loss');
             if (!grouped[id]) grouped[id] = [];
             grouped[id].push({
                 date: item.date ? String(item.date).slice(0, 10) : 'N/A',
                 createdAt: item.createdAt || '',
                 pnl,
-                result: String(outcome).toLowerCase().includes('win') ? 'Win' : 'Loss'
+                result: String(outcome).toLowerCase().includes('win') ? 'Win' : String(outcome).toLowerCase().includes('breakeven') ? 'Breakeven' : 'Loss'
             });
         });
         Object.values(grouped).forEach(list => list.sort((a, b) => {
@@ -3641,9 +4252,34 @@ function MintPipApp() {
     }, [trades, accounts, activeDatabase]);
     const accountRef = useRef({ id: '', hasAccounts: false });
     accountRef.current = { id: activeAccountId, hasAccounts: accounts.length > 0 };
-    const normAcc = (a) => ({ ...a, id: a._id || a.id, payouts: (a.payouts || []).map(p => ({ ...p, id: p._id || p.id || `${p.date}-${p.amount}` })) });
+    const centMapRef = useRef({}); centMapRef.current = Object.fromEntries(accounts.filter(a => a.isCent).map(a => [String(a.id), 0.01]));
+    const normAcc = (a) => ({ ...a, id: a._id || a.id, payouts: (a.payouts || []).map(p => ({ ...p, id: p._id || p.id || `${p.date}-${p.amount}` })), deposits: (a.deposits || []).map(p => ({ ...p, id: p._id || p.id || `${p.date}-${p.amount}` })) });
     const scopeDocs = (docs, dbType) => {
         const { id, hasAccounts } = accountRef.current;
+        // Keep the original Overview / Analytics / Calendar / Chart Analyzer UI,
+        // but feed it only strategy-version backtest trades converted to its legacy P/L shape.
+        if (dbType === 'backtest') {
+            const initial = Number(backtestBalance) > 0 ? Number(backtestBalance) : 10000;
+            let equity = initial;
+            const scope = btScopeRef.current;
+            const scoped = [...docs].filter(d => d.strategyVersionId && (scope === 'all' || String(d.strategyVersionId) === String(scope)) && (!d.signalStatus || d.signalStatus === 'executed'))
+                .sort((a,b) => String(a.date||'').localeCompare(String(b.date||'')) || String(a.createdAt||'').localeCompare(String(b.createdAt||'')));
+            const converted = scoped.map(d => {
+                    const entry=Number(d.entryPrice), stop=Number(d.slPrice), exit=Number(d.exitPrice);
+                    const dir=String(d.direction||'').toUpperCase();
+                    const riskDistance=Math.abs(entry-stop);
+                    const r=(d.actualR !== null && d.actualR !== undefined && d.actualR !== '' && Number.isFinite(Number(d.actualR))) ? Number(d.actualR) : (riskDistance>0 && Number.isFinite(exit) ? (dir==='BUY' ? exit-entry : entry-exit)/riskDistance : 0);
+                    const riskPct=Number(d.riskPct)>0?Number(d.riskPct):0.5;
+                    const pnl=equity*riskPct/100*r; equity += pnl;
+                    const pair=String(d.pair||'GBPUSD').replace(/([A-Z]{3})([A-Z]{3})/,'$1/$2');
+                    return {...d, pairDirection:`${pair} - ${dir==='SELL'?'SELL':'BUY'}`, session:d.session==='New York AM'?'New York Session':'London Session',
+                        profitAmount:pnl>0?pnl:null, lossAmount:pnl<0?Math.abs(pnl):null, outcome:r>0?'Win':r<0?'Loss':'Breakeven',
+                        planeTarget:`1:${Number(d.plannedR||0).toFixed(2)}`, fvgTap:d.fvgType||'', smtDivergence:d.ictChecklist?.smtConfirmation?'Confirmed':'',
+                        executionRules:Object.entries(d.ictChecklist||{}).filter(([,v])=>v===true).map(([k])=>k), accountId:'', note:[d.strategyVersionCode,d.note].filter(Boolean).join(' · ')};
+                });
+            setBtSummary({ initial, current: equity, pnl: equity - initial, count: converted.length });
+            return converted;
+        }
         if (dbType !== 'live' || !hasAccounts) return docs;
         return id === '__legacy' ? docs.filter(d => !d.accountId) : docs.filter(d => d.accountId === id);
     };
@@ -3677,9 +4313,9 @@ function MintPipApp() {
     useEffect(() => { // switching account re-scopes every tab (Overview, Analytics, Calendar, charts)
         const raw = rawDocsRef.current;
         if (raw) { parseMongoData(scopeDocs(raw.list, raw.dbType)); setLegacyCount(raw.dbType === 'live' ? raw.list.filter(d => !d.accountId).length : 0); }
-    }, [activeAccountId, accounts]);
+    }, [activeAccountId, accounts, backtestBalance, btEffectiveScope]);
     const saveAccount = async (acc) => {
-        const body = { ...acc, payouts: (acc.payouts || []).map(p => ({ date: p.date, amount: p.amount })) };
+        const body = { ...acc, payouts: (acc.payouts || []).map(p => ({ date: p.date, amount: p.amount })), deposits: (acc.deposits || []).map(p => ({ date: p.date, amount: p.amount })) };
         delete body.id; delete body._id;
         if (!acc.id) body.color = getUniqueAccountColor(accounts);
         try {
@@ -3698,9 +4334,9 @@ function MintPipApp() {
         accounts.forEach(account => {
             if (String(account.status || 'Active').toLowerCase() !== 'active') return;
             const metrics = computeAccount(account, accountTradesById[account.id] || []);
-            if (metrics.health !== 'breach' || breachStatusSyncRef.current.has(account.id)) return;
+            if (!metrics.failed || breachStatusSyncRef.current.has(account.id)) return;
             breachStatusSyncRef.current.add(account.id);
-            Promise.resolve(saveAccount({ ...account, status: 'Breached' })).then(saved => {
+            Promise.resolve(saveAccount({ ...account, status: failLabelFor(account) })).then(saved => {
                 if (!saved) breachStatusSyncRef.current.delete(account.id);
                 else breachStatusSyncRef.current.delete(account.id);
             }).catch(() => breachStatusSyncRef.current.delete(account.id));
@@ -3717,6 +4353,9 @@ function MintPipApp() {
             if (activeAccountId === acc.id) setActiveAccountId(rest[0] ? rest[0].id : '');
         } catch (e) { alert('Could not reach the server.'); }
     };
+    // Failed (funded) / Wash (live) accounts are locked: no new trades until a deposit re-opens a live account.
+    const accountLockedById = (id) => { const a = accounts.find(x => x.id === id); return !!a && isAccountLocked(a, computeAccount(a, accountTradesById[a.id] || [])); };
+    const lockedMessage = (id) => { const a = accounts.find(x => x.id === id); return a && isLiveAcc(a) ? `${a.name} is WASH (locked). Make a new deposit in Accounts to re-open it.` : `${a ? a.name : 'This account'} has FAILED (locked). No more trades can be added.`; };
     const resolveAccountId = () => newTradeForm.accountId ?? (accounts.length === 1 ? accounts[0].id : '');
     const openAccountWorkspace = (id) => {
         setActiveAccountId(id);
@@ -3740,11 +4379,12 @@ function MintPipApp() {
     eqRangeRef.current = eqRange;
     useEffect(() => { if (trades.length) renderCharts(trades); }, [eqRange]);
     useEffect(() => { if (trades.length) renderCharts(trades); }, [uiTheme]); // re-colour charts on style change
-    // Switching Live <-> Backtest always lands on Overview, scrolled to the top
+    // Switching modes opens the matching landing page, scrolled to the top
+    useEffect(() => { if (activeDatabase === 'backtest') loadBtVersions(); }, [activeDatabase]);
     const dbFirstRun = useRef(true);
     useEffect(() => {
-        if (dbFirstRun.current) { dbFirstRun.current = false; return; }
-        setActiveTab('overview');
+        if (dbFirstRun.current) { dbFirstRun.current = false; if (activeDatabase === 'backtest') setActiveTab('bt-dashboard'); return; }
+        setActiveTab(activeDatabase === 'backtest' ? 'bt-dashboard' : 'overview');
         window.scrollTo({ top: 0, behavior: 'smooth' });
     }, [activeDatabase]);
     const fetchTrades = async (isSilent = false) => {
@@ -3818,6 +4458,8 @@ function MintPipApp() {
 
     // Live trades: the daily checklist must be completed once per day before the Add Trade form opens
     const requestAddTrade = () => {
+        if (activeDatabase === 'live' && activeAccountId && activeAccountId !== '__legacy' && accountLockedById(activeAccountId)) { showToast(lockedMessage(activeAccountId), 'error'); return; }
+        if (activeDatabase === 'backtest') { if (!activeTab.startsWith('bt-')) setActiveTab('bt-journal'); setBtNewTradeSignal(n => n + 1); return; }
         if (activeDatabase === 'live' && !checklistOff() && !checklistDoneToday()) { setIsChecklistOpen(true); return; }
         setIsAddModalOpen(true);
     };
@@ -3949,6 +4591,7 @@ function MintPipApp() {
             return;
         }
 
+        if (activeDatabase === 'live' && !editingPageId && resolveAccountId() && accountLockedById(resolveAccountId())) { showToast(lockedMessage(resolveAccountId()), 'error'); return; }
         setIsSubmittingTrade(true);
 
         // ✏️ Editing an existing trade: update the same MongoDB document (new images are added to the existing ones)
@@ -4164,8 +4807,9 @@ function MintPipApp() {
                 setupScoreVal = label;
             }
 
-            const profitAmt = Number(item.profitAmount) || 0;
-            const lossAmt = Number(item.lossAmount) || 0;
+            const itemK = centMapRef.current[String(item.accountId || '')] || 1; // cent account: cents -> USD
+            const profitAmt = (Number(item.profitAmount) || 0) * itemK;
+            const lossAmt = (Number(item.lossAmount) || 0) * itemK;
             let pnl = 0;
             if (profitAmt > 0) pnl = profitAmt;
             else if (lossAmt > 0) pnl = -Math.abs(lossAmt);
@@ -4181,6 +4825,8 @@ function MintPipApp() {
             return {
                 id: index + 1,
                 pageId: item._id, // MongoDB _id (used for edit / delete)
+                strategyVersionCode: item.strategyVersionCode || '',
+                strategyVersionNameSnapshot: item.strategyVersionNameSnapshot || '',
                 accountId: item.accountId || '',
                 pairTag: pairDirectionTag,
                 sessionRaw: rawSession === 'N/A' ? '' : rawSession,
@@ -4207,8 +4853,8 @@ function MintPipApp() {
                 slPrice: num(item.slPrice),
                 tpPrice: num(item.tpPrice),
                 lotSize: num(item.lotSizeRisk),
-                profitAmount: num(item.profitAmount),
-                lossAmount: num(item.lossAmount),
+                profitAmount: num(item.profitAmount) === null ? null : num(item.profitAmount) * itemK,
+                lossAmount: num(item.lossAmount) === null ? null : num(item.lossAmount) * itemK,
                 outcomeRaw: item.outcome || '',
                 rawNote: rawNoteText,
                 date: dateStr,
@@ -4225,7 +4871,7 @@ function MintPipApp() {
                 note: rawNoteText.trim() !== '' ? rawNoteText : 'නෝට් එකක් නොමැත',
                 beforeCharts: shots.before,
                 afterCharts: shots.after,
-                result: String(outcome).toLowerCase().includes('win') ? 'Win' : 'Loss'
+                result: String(outcome).toLowerCase().includes('win') ? 'Win' : String(outcome).toLowerCase().includes('breakeven') ? 'Breakeven' : 'Loss'
             };
         });
 
@@ -4573,8 +5219,8 @@ function MintPipApp() {
 
         const n = filteredTrades.length;
         const fWins = filteredTrades.filter(t => t.result === 'Win').length;
-        const fLosses = n - fWins;
-        const winRateNum = (fWins / n) * 100;
+        const fLosses = filteredTrades.filter(t => t.result === 'Loss').length;
+        const winRateNum = (fWins / Math.max(1, fWins + fLosses)) * 100;
         const winRate = winRateNum.toFixed(1);
         const totalPeriodPnL = filteredTrades.reduce((a, t) => a + t.pnl, 0);
         const grossProfit = filteredTrades.filter(t => t.pnl > 0).reduce((a, t) => a + t.pnl, 0);
@@ -4624,9 +5270,9 @@ function MintPipApp() {
         const accountName = activeDatabase === 'backtest' ? 'Backtest Account' : (repAcc ? esc(repAcc.name) : (activeAccountId === '__legacy' ? 'Legacy trades (no account)' : 'Live Account'));
         const accountColor = activeDatabase === 'backtest' ? '#8B5CF6' : (repAcc && repAcc.color ? repAcc.color : '#10B981');
         // Read-only account / payout / fee summary for the report (does not touch the Accounts tab logic)
-        const accStart = repAcc ? Number(repAcc.startBalance) || 0 : 0;
+        const accStart = repAcc ? (Number(repAcc.startBalance) || 0) * centK(repAcc) : 0;
         const accFee = repAcc ? Number(repAcc.fee) || 0 : 0;
-        const accPayoutsAll = repAcc ? (repAcc.payouts || []) : [];
+        const accPayoutsAll = repAcc ? (repAcc.payouts || []).map(p => ({ ...p, amount: (Number(p.amount) || 0) * centK(repAcc) })) : [];
         const accPayoutsPeriod = accPayoutsAll.filter(p => p.date && String(p.date).slice(0, 10) >= startKey && String(p.date).slice(0, 10) <= endKey);
         const sumPayouts = (arr) => arr.reduce((s2, p) => s2 + (Number(p.amount) || 0), 0);
         const periodPayoutTotal = sumPayouts(accPayoutsPeriod);
@@ -5288,6 +5934,26 @@ function MintPipApp() {
                             <button type="button" onClick={() => setShowAddAccountModal(true)} className="mt-5 rounded-xl bg-indigo-600 px-5 py-3 text-xs font-extrabold text-white shadow-lg shadow-indigo-950/30 transition hover:bg-indigo-500">+ Add your first account</button>
                         </div>
                     )}
+
+                    {/* Standalone backtesting entry point on the all-accounts home */}
+                    <section className="relative overflow-hidden rounded-3xl border border-cyan-500/25 bg-gradient-to-br from-[#101B32] via-[#111A2D] to-[#0B1222] p-6 sm:p-8 shadow-xl shadow-cyan-950/10">
+                        <div className="pointer-events-none absolute -right-12 -top-16 h-56 w-56 rounded-full bg-cyan-500/10 blur-3xl" />
+                        <div className="relative flex flex-col gap-6 lg:flex-row lg:items-center lg:justify-between">
+                            <div className="flex items-start gap-4">
+                                <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl border border-cyan-400/25 bg-cyan-400/10 text-cyan-300">
+                                    <svg className="h-7 w-7" fill="none" stroke="currentColor" strokeWidth="1.8" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" d="M3 3v18h18M7 14l4-4 3 3 6-7" /></svg>
+                                </div>
+                                <div>
+                                    <p className="text-[10px] font-black uppercase tracking-[0.22em] text-cyan-300/80">Independent workspace</p>
+                                    <h2 className="mt-1 text-2xl font-black tracking-tight text-white">Strategy Backtesting</h2>
+                                    <p className="mt-2 max-w-2xl text-sm leading-relaxed text-slate-400">Test ICT Silver Bullet strategy versions, review your trade journal, compare performance and monitor risk — without opening a trading account.</p>
+                                </div>
+                            </div>
+                            <button type="button" onClick={() => { setActiveDatabase('backtest'); setActiveTab('bt-dashboard'); setShowAccountPicker(false); window.scrollTo({ top: 0, behavior: 'smooth' }); }} className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl border border-cyan-300/30 bg-cyan-400 px-5 py-3 text-sm font-black text-slate-950 shadow-lg shadow-cyan-950/20 transition hover:bg-cyan-300 active:scale-[0.98]">
+                                Open Backtest <span aria-hidden="true">→</span>
+                            </button>
+                        </div>
+                    </section>
                     {showAddAccountModal && <AccountCreateModal onClose={() => setShowAddAccountModal(false)} onSave={saveAccount} />}
                 </main>
             ) : (
@@ -5318,30 +5984,6 @@ function MintPipApp() {
                         <button type="button" onClick={() => { setActiveDatabase('live'); setShowAccountPicker(true); window.scrollTo({ top: 0, behavior: 'smooth' }); }} className={`inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-bold transition ${isDark ? 'border-indigo-500/30 bg-indigo-500/10 text-indigo-300 hover:bg-indigo-500/20' : 'border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100'}`} title="Return to account selection">
                             <Ico n="grid" className="h-4 w-4" /> All Accounts
                         </button>
-                        <div className={`flex items-center p-1 rounded-xl border ${isDark ? 'bg-[#0E1426] border-white/10' : 'bg-slate-100 border-slate-200'}`}>
-                            <button
-                                onClick={() => setActiveDatabase('live')}
-                                className={`px-4 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${activeDatabase === 'live'
-                                    ? 'bg-[#6366F1] text-white shadow-md'
-                                    : isDark ? 'text-slate-400 hover:text-white' : 'text-slate-600 hover:text-slate-900'
-                                    }`}
-                            >
-                                <span className={`w-2 h-2 rounded-full ${activeDatabase === 'live' ? 'bg-emerald-400 animate-pulse' : 'bg-slate-400'}`}></span>
-                                Forword Test
-                            </button>
-                            <button
-                                onClick={() => setActiveDatabase('backtest')}
-                                className={`px-4 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${activeDatabase === 'backtest'
-                                    ? 'bg-[#6366F1] text-white shadow-md'
-                                    : isDark ? 'text-slate-400 hover:text-white' : 'text-slate-600 hover:text-slate-900'
-                                    }`}
-                            >
-                                <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.2" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z" />
-                                </svg>
-                                Backtest Data
-                            </button>
-                        </div>
                     </div>
 
                     <div className="flex items-center space-x-2.5">
@@ -5366,7 +6008,7 @@ function MintPipApp() {
                             <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M12 4v16m8-8H4" />
                             </svg>
-                            <span>Add Trade</span>
+                            <span>{activeDatabase === 'backtest' ? 'New Backtest Trade' : 'Add Trade'}</span>
                         </button>
 
                         <div className={`hidden xl:flex items-center space-x-2.5 px-3.5 py-1.5 rounded-full border text-xs font-semibold shadow-inner ${isDark ? 'bg-[#0E1426]/80 border-white/10' : 'bg-slate-100/80 border-slate-200'}`}>
@@ -5426,9 +6068,17 @@ function MintPipApp() {
                         { id: 'overview', label: 'Overview' },
                         { id: 'analytics', label: 'Analytics' },
                         { id: 'calendar', label: 'Calendar & Reports' },
-                            { id: 'accounts', label: 'Accounts' },
+                            ...(activeDatabase === 'live' ? [{ id: 'accounts', label: 'Accounts' }] : []),
                         { id: 'analyzer', label: 'Chart Analyzer' },
-                        { id: 'lab', label: 'Edge Lab' }
+                        { id: 'lab', label: 'Edge Lab' },
+                        ...(activeDatabase === 'backtest' ? [
+                            { id: 'bt-dashboard', label: 'BT Dashboard' },
+                            { id: 'bt-journal', label: 'Trade Journal' },
+                            { id: 'bt-versions', label: 'Strategy Versions' },
+                            { id: 'bt-compare', label: 'Compare' },
+                            { id: 'bt-risk', label: 'Risk Monitor' },
+                            { id: 'bt-import', label: 'Import / Export' }
+                        ] : [])
                     ].filter(tab => tab.id !== 'lab' || activeDatabase === 'live').map(tab => (
                         <button
                             key={tab.id}
@@ -5467,15 +6117,34 @@ function MintPipApp() {
                     </div>
                 ))}
 
-                {activeTab !== 'lab' && <PageToolbar tab={activeTab} isLive={activeDatabase === 'live'} accounts={accounts} activeId={activeAccountId} setActiveId={setActiveAccountId} trades={trades} accountTradesById={accountTradesById} legacyCount={legacyCount} onManage={() => setActiveTab('accounts')} />}
+                {activeDatabase === 'backtest' && (() => {
+                    const money = (n) => `${n < 0 ? '-' : ''}$${Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+                    const scopeV = btVersions.find(v => String(v._id) === String(btEffectiveScope));
+                    const card = isDark ? 'bg-[#0E1426] border-white/10' : 'bg-white border-slate-200';
+                    return <div className={`flex flex-wrap items-center justify-between gap-4 rounded-2xl border px-4 py-3 ${card}`}>
+                        <div className="min-w-[180px]"><div className={`text-xs font-extrabold ${isDark?'text-white':'text-slate-900'}`}>Backtest Account Balance</div><div className="text-[10px] text-slate-500 mt-1">{scopeV ? `${scopeV.code} · ${btSummary.count} executed trade(s)` : `All versions · ${btSummary.count} executed trade(s)`} — updates automatically as trades are added.</div></div>
+                        <div className="flex items-center gap-5">
+                            <div><div className="text-[9px] uppercase font-bold text-slate-500">Current balance</div><div className={`text-xl font-black ${btSummary.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{money(btSummary.current)}</div></div>
+                            <div><div className="text-[9px] uppercase font-bold text-slate-500">P/L</div><div className={`text-sm font-black ${btSummary.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{btSummary.pnl >= 0 ? '+' : ''}{money(btSummary.pnl)} <span className="text-[10px]">({(btSummary.pnl / (btSummary.initial || 1) * 100).toFixed(2)}%)</span></div></div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                            {!activeTab.startsWith('bt-') && btVersions.length > 0 && <select aria-label="Backtest version" value={btEffectiveScope} onChange={e => setBtScopeId(e.target.value)} className={`rounded-xl border px-3 py-2 text-xs font-bold outline-none ${isDark?'bg-[#0B1222] border-white/10 text-white':'bg-white border-slate-200 text-slate-900'}`}><option value="all">All versions</option>{btVersions.map(v => <option key={v._id} value={v._id}>{v.code}{v.status === 'completed' ? ' ✓' : v.locked ? ' 🔒' : ''}</option>)}</select>}
+                            <span className="text-[10px] font-bold text-slate-500">Start $</span><input aria-label="Backtest starting balance" type="number" min="0.01" step="0.01" value={backtestBalanceDraft} onChange={e=>setBacktestBalanceDraft(e.target.value)} className={`w-28 rounded-xl border px-3 py-2 text-sm font-black outline-none ${isDark?'bg-[#0B1222] border-white/10 text-white':'bg-white border-slate-200 text-slate-900'}`}/>
+                            <button disabled={backtestBalanceSaving} onClick={saveBacktestBalance} className="rounded-xl bg-emerald-500 px-4 py-2 text-xs font-extrabold text-slate-950 disabled:opacity-50">{backtestBalanceSaving?'Saving…':'Save'}</button>
+                        </div>
+                    </div>;
+                })()}
 
+                {activeTab !== 'lab' && !activeTab.startsWith('bt-') && <PageToolbar tab={activeTab} isLive={activeDatabase === 'live'} accounts={accounts} activeId={activeAccountId} setActiveId={setActiveAccountId} trades={trades} accountTradesById={accountTradesById} legacyCount={legacyCount} onManage={() => setActiveTab('accounts')} />}
+
+                {activeDatabase === 'backtest' && activeTab.startsWith('bt-') && <BacktestWorkspace view={activeTab} isDark={isDark} accountBalance={btSummary.current} newTradeSignal={btNewTradeSignal} onChanged={onBtChanged} onNewTradeHandled={() => setBtNewTradeSignal(0)} />}
                 {activeTab === 'overview' && activeDatabase === 'live' && <AccountGuard account={accounts.find(a => a.id === activeAccountId) || accounts[0]} trades={trades} />}
 
                 {activeTab === 'lab' && activeDatabase === 'live' && <EdgeLab key={activeAcc ? activeAcc.id : 'all'} isDark={isDark} trades={trades} risk={risk} acc={activeAcc} accounts={accounts} />}
 
-                {activeTab === 'analyzer' && <ChartAnalyzer apiBase={API_BASE} onUseInJournal={openTradeFromAnalysis} />}
+                {activeTab === 'analyzer' && <ChartAnalyzer apiBase={API_BASE} onUseInJournal={openTradeFromAnalysis} trades={activeDatabase === 'backtest' ? trades : []} />}
 
-                {activeTab === 'accounts' && (
+                {activeTab === 'accounts' && activeDatabase === 'live' && (
                     <AccountsPanel accounts={accounts} onSave={saveAccount} onDelete={deleteAccount} onSelect={setActiveAccountId} onOpenAccount={openAccountWorkspace} activeId={activeAccountId} trades={trades} accountTradesById={accountTradesById} isLive={activeDatabase === 'live'} />
                 )}
 
@@ -6012,7 +6681,7 @@ function MintPipApp() {
                                     ) : (
                                         <select value={resolveAccountId()} onChange={(e) => setNewTradeForm({ ...newTradeForm, accountId: e.target.value })} className="w-full px-3 py-3 rounded-xl border bg-[#141B30] border-[#232C45] text-slate-200 font-bold">
                                             <option value="">Select account…</option>
-                                            {accounts.map(a => <option key={a.id} value={a.id}>{a.name} · {a.firm || a.type} · {a.phase}</option>)}
+                                            {accounts.map(a => { const lk = !editingPageId && accountLockedById(a.id); return <option key={a.id} value={a.id} disabled={lk}>{a.name} · {a.firm || a.type} · {a.phase}{lk ? (isLiveAcc(a) ? ' — 🔒 WASH' : ' — 🔒 FAILED') : ''}</option>; })}
                                         </select>
                                     )}
                                 </div>
@@ -6240,7 +6909,7 @@ function MintPipApp() {
 
                             <div className="grid grid-cols-2 gap-3">
                                 <div className={`transition-all duration-500 ${newTradeForm.outcome === 'Loss' ? 'opacity-35 blur-[2px] pointer-events-none select-none' : ''}`} aria-disabled={newTradeForm.outcome === 'Loss'}>
-                                    <label className="block font-bold mb-1 text-slate-400">PROFIT AMOUNT ($)</label>
+                                    <label className="block font-bold mb-1 text-slate-400">PROFIT AMOUNT {activeDatabase === 'live' && accounts.find(a => a.id === resolveAccountId())?.isCent ? '(USC cents)' : '($)'}{activeDatabase === 'live' && accounts.find(a => a.id === resolveAccountId())?.isCent && Number(newTradeForm.profitAmount) > 0 ? <span className="ml-2 text-emerald-400">≈ {fm(Number(newTradeForm.profitAmount) / 100)}</span> : null}</label>
                                     <input 
                                         type="number" 
                                         step="0.01"
@@ -6252,7 +6921,7 @@ function MintPipApp() {
                                     />
                                 </div>
                                 <div className={`transition-all duration-500 ${newTradeForm.outcome === 'Win' ? 'opacity-35 blur-[2px] pointer-events-none select-none' : ''}`} aria-disabled={newTradeForm.outcome === 'Win'}>
-                                    <label className="block font-bold mb-1 text-slate-400">LOSS AMOUNT ($)</label>
+                                    <label className="block font-bold mb-1 text-slate-400">LOSS AMOUNT {activeDatabase === 'live' && accounts.find(a => a.id === resolveAccountId())?.isCent ? '(USC cents)' : '($)'}{activeDatabase === 'live' && accounts.find(a => a.id === resolveAccountId())?.isCent && Number(newTradeForm.lossAmount) > 0 ? <span className="ml-2 text-emerald-400">≈ {fm(Number(newTradeForm.lossAmount) / 100)}</span> : null}</label>
                                     <input 
                                         type="number" 
                                         step="0.01"
@@ -6502,7 +7171,7 @@ function MintPipApp() {
 
             <ChecklistGate open={isChecklistOpen} isDark={isDark} onClose={() => setIsChecklistOpen(false)} onPass={() => { setIsChecklistOpen(false); setIsAddModalOpen(true); }} />
 
-            <Mt5ImportModal open={isMt5Open} isDark={isDark} accounts={accounts} activeAcc={activeAcc} docs={rawDocsRef.current && rawDocsRef.current.dbType === 'live' ? rawDocsRef.current.list : []} apiBase={API_BASE} onClose={() => setIsMt5Open(false)} onDone={() => { loadAccounts(); if (fetchTradesRef.current) fetchTradesRef.current(false); }} />
+            <Mt5ImportModal open={isMt5Open} isDark={isDark} accounts={accounts.filter(a => !accountLockedById(a.id))} activeAcc={activeAcc} docs={rawDocsRef.current && rawDocsRef.current.dbType === 'live' ? rawDocsRef.current.list : []} apiBase={API_BASE} onClose={() => setIsMt5Open(false)} onDone={() => { loadAccounts(); if (fetchTradesRef.current) fetchTradesRef.current(false); }} />
             <PendingPanel open={isPendingOpen} isDark={isDark} trades={trades} onClose={() => setIsPendingOpen(false)} onEdit={(t) => { setIsPendingOpen(false); openEditTrade(t); }} />
 
             {/* AI performance report (server-side analytics + AI narrative) */}
@@ -6690,7 +7359,12 @@ function MintPipApp() {
 
                         <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
                             <div className="flex items-center gap-2">
-                                {selectedTrade.pageId && (
+                                {selectedTrade.pageId && activeDatabase === 'backtest' && (
+                                    <button onClick={() => { setIsDetailsOpen(false); setIsDateModalOpen(false); setActiveTab('bt-journal'); }} className="px-4 py-2.5 rounded-xl bg-amber-500/10 text-amber-400 border border-amber-500/30 text-xs font-bold hover:bg-amber-500/20 transition">
+                                        ✏️ Edit in Trade Journal
+                                    </button>
+                                )}
+                                {selectedTrade.pageId && activeDatabase !== 'backtest' && (
                                     <>
                                         <button onClick={() => openEditTrade(selectedTrade)} className="px-4 py-2.5 rounded-xl bg-amber-500/10 text-amber-400 border border-amber-500/30 text-xs font-bold hover:bg-amber-500/20 transition">
                                             ✏️ Edit

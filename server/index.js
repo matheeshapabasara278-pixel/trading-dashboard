@@ -125,7 +125,7 @@ const MONGODB_URI = process.env.MONGODB_URI || process.env.MONGO_URI;
 // The app ALWAYS uses this database (default: mintpipDB), whatever the connection string says.
 // (A connection string without a database name makes MongoDB silently fall back to the "test" database.)
 const MONGODB_DB = process.env.MONGODB_DB || 'mintpipDB';
-const SERVER_BUILD = 'mintpipDB-v7-mt5-import'; // shown in the terminal and in /api/health, so you can tell which index.js is really running
+const SERVER_BUILD = 'mintpipDB-v10-account-lock'; // shown in the terminal and in /api/health, so you can tell which index.js is really running
 console.log(`MintPip server build ${SERVER_BUILD} (target database: "${MONGODB_DB}")`);
 const TRADES_COLLECTION = process.env.MONGODB_TRADES_COLLECTION || 'trades';
 const ACCOUNTS_COLLECTION = process.env.MONGODB_ACCOUNTS_COLLECTION || 'accounts';
@@ -195,17 +195,53 @@ const tradeSchema = new mongoose.Schema(
     grossProfit: { type: Number, default: null },
     exitReason: { type: String, default: '' }, // SL | TP | Manual | Stop out
     entryType: { type: String, default: '' }, // Market | Limit | Stop
+    higherTimeframe: { type: String, default: 'H4' },
+    confirmationTimeframe: { type: String, default: 'M5 / M15' },
+    actualR: { type: Number, default: null },
+    accountBalance: { type: Number, default: null },
     durationMin: { type: Number, default: null },
     source: { type: String, default: '' }, // 'mt5' when the numbers came from an MT5 report
     note: { type: String, default: '' },
     screenshotUrl: { type: String, default: '' }, // first Cloudinary secure URL
     beforeCharts: { type: [String], default: [] }, // all "before" image URLs
     afterCharts: { type: [String], default: [] }, // all "after" image URLs
-    screenshotPublicIds: { type: [String], default: [], select: false } // Cloudinary ids (used on delete)
+    screenshotPublicIds: { type: [String], default: [], select: false }, // Cloudinary ids (used on delete)
+    // ICT Silver Bullet backtesting fields. Existing live/legacy trades remain valid.
+    strategyVersionId: { type: String, default: '', index: true },
+    strategyVersionCode: { type: String, default: '' },
+    strategyVersionNameSnapshot: { type: String, default: '' },
+    strategyRulesSnapshot: { type: String, default: '' },
+    strategyRequiredChecklistSnapshot: { type: [String], default: [] },
+    pair: { type: String, default: '' },
+    direction: { type: String, default: '' },
+    entryTimeNY: { type: String, default: '' },
+    dayType: { type: String, default: '' },
+    htfBias: { type: String, default: '' },
+    liquidityRef: { type: String, default: '' },
+    ictChecklist: { type: mongoose.Schema.Types.Mixed, default: {} },
+    entryTimeframe: { type: String, default: 'M1' },
+    riskPct: { type: Number, default: null },
+    fvgEntryLocation: { type: String, default: '' },
+    plannedR: { type: Number, default: null },
+    netR: { type: Number, default: null }, // manually confirmed realized R after spread, commission and slippage
+    spreadPips: { type: Number, default: null },
+    slippagePips: { type: Number, default: null },
+    fvgType: { type: String, default: '' },
+    fvgFresh: { type: String, default: '' },
+    setupGrade: { type: String, default: '' },
+    tradeReasoning: { type: String, default: '' },
+    lessonsLearned: { type: String, default: '' },
+    sampleType: { type: String, enum: ['development', 'out_of_sample'], default: 'development', index: true },
+    signalStatus: { type: String, enum: ['executed', 'skipped', 'expired', 'unfilled', 'invalid'], default: 'executed', index: true },
+    setupValid: { type: Boolean, default: true },
+    riskGroupId: { type: String, default: '' },
+    importFingerprint: { type: String, default: undefined },
+    ruleViolations: { type: [String], default: [] }
   },
   { timestamps: true }
 );
 
+tradeSchema.index({ importFingerprint: 1 }, { unique: true, sparse: true });
 const Trade = mongoose.models.Trade || mongoose.model('Trade', tradeSchema, TRADES_COLLECTION);
 
 // ---------------------------------------------------------------------------
@@ -233,18 +269,41 @@ const accountSchema = new mongoose.Schema(
     profitSplit: { type: Number, default: 80 },
     fee: { type: Number, default: 0 },
     color: { type: String, default: '#6366F1' },
+    isCent: { type: Boolean, default: false }, // cent account (Exness USC): balances / P&L are entered in cents, 100 = 1 USD
     mt5Login: { type: String, default: '' }, // MT5 account number, so a report finds its account automatically
-    payouts: [{ date: String, amount: Number }],
+    payouts: [{ date: String, amount: Number }], // funded: payouts received / live: withdrawals
+    deposits: [{ date: String, amount: Number }], // live accounts: extra deposits after the starting deposit
+    lockedReason: { type: String, default: '' },
+    lockedAt: { type: Date, default: null },
     fees: [{ date: String, label: String, amount: Number }] // extra fees: resets, retakes, add-ons (fee = initial challenge fee)
   },
   { timestamps: true }
 );
 const Account = mongoose.models.Account || mongoose.model('Account', accountSchema, ACCOUNTS_COLLECTION);
 
-const ACCOUNT_KEYS = ['name', 'firm', 'type', 'phase', 'status', 'startBalance', 'startDate', 'endDate', 'dailyLossPct', 'weeklyLossPct', 'riskTargetPct', 'maxLossStreak', 'maxDDPct', 'ddType', 'targetPct', 'minDays', 'consistencyPct', 'profitSplit', 'fee', 'color', 'mt5Login'];
+// Strategy definitions are stored separately so each trade can reference one frozen version.
+const BACKTEST_VERSIONS_COLLECTION = process.env.MONGODB_BACKTEST_VERSIONS_COLLECTION || 'backtest_strategy_versions';
+const strategyVersionSchema = new mongoose.Schema({
+  code: { type: String, required: true, unique: true, trim: true, uppercase: true },
+  name: { type: String, required: true, trim: true },
+  testName: { type: String, default: '' },
+  description: { type: String, default: '' },
+  rules: { type: String, default: '' },
+  requiredChecklist: { type: [String], default: [] },
+  status: { type: String, enum: ['active', 'inactive', 'archived', 'completed'], default: 'active' },
+  completedAt: { type: Date, default: null },
+  seeded: { type: Boolean, default: false }
+}, { timestamps: true });
+const StrategyVersion = mongoose.models.StrategyVersion || mongoose.model('StrategyVersion', strategyVersionSchema, BACKTEST_VERSIONS_COLLECTION);
+
+const backtestSettingsSchema = new mongoose.Schema({ key: { type: String, unique: true, default: 'main' }, initialBalance: { type: Number, min: 0.01, default: 10000 } }, { timestamps: true });
+const BacktestSettings = mongoose.models.BacktestSettings || mongoose.model('BacktestSettings', backtestSettingsSchema, process.env.MONGODB_BACKTEST_SETTINGS_COLLECTION || 'backtest_settings');
+
+const ACCOUNT_KEYS = ['name', 'firm', 'type', 'phase', 'status', 'startBalance', 'startDate', 'endDate', 'dailyLossPct', 'weeklyLossPct', 'riskTargetPct', 'maxLossStreak', 'maxDDPct', 'ddType', 'targetPct', 'minDays', 'consistencyPct', 'profitSplit', 'fee', 'color', 'mt5Login', 'isCent'];
 const pickAccount = (b = {}) => {
   const out = {};
   ACCOUNT_KEYS.forEach((k) => { if (b[k] !== undefined) out[k] = b[k]; });
+  if (Array.isArray(b.deposits)) out.deposits = b.deposits.map((p) => ({ date: String(p.date || ''), amount: Math.max(0, Number(p.amount) || 0) }));
   if (Array.isArray(b.payouts)) out.payouts = b.payouts.map((p) => ({ date: String(p.date || ''), amount: Number(p.amount) || 0 }));
   if (Array.isArray(b.fees)) out.fees = b.fees.map((f) => ({ date: String(f.date || ''), label: String(f.label || 'Fee'), amount: Number(f.amount) || 0 }));
   return out;
@@ -333,16 +392,16 @@ const isValidId = (id) => mongoose.Types.ObjectId.isValid(id);
 // Shows exactly which database / collection the app is reading and writing (open /api/health in the browser)
 app.get('/api/health', ensureDb, async (req, res) => {
   try {
-    const [trades, live, backtest, accounts] = await Promise.all([
-      Trade.countDocuments(), Trade.countDocuments({ databaseType: 'live' }), Trade.countDocuments({ databaseType: 'backtest' }), Account.countDocuments()
+    const [trades, live, backtest, accounts, strategyVersions] = await Promise.all([
+      Trade.countDocuments(), Trade.countDocuments({ databaseType: 'live' }), Trade.countDocuments({ databaseType: 'backtest' }), Account.countDocuments(), StrategyVersion.countDocuments()
     ]);
     res.json({
       success: true,
       build: SERVER_BUILD,
       database: mongoose.connection.name,
       host: mongoose.connection.host,
-      collections: { trades: Trade.collection.name, accounts: Account.collection.name },
-      counts: { trades, live, backtest, accounts }
+      collections: { trades: Trade.collection.name, accounts: Account.collection.name, strategyVersions: StrategyVersion.collection.name },
+      counts: { trades, live, backtest, accounts, strategyVersions }
     });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
@@ -372,6 +431,10 @@ app.post('/api/trades/add', handleUpload, ensureDb, async (req, res) => {
     }
     if (databaseType === 'live' && !String(b.accountId || '').trim()) {
       return res.status(400).json({ success: false, error: 'Account is required for live trades.' });
+    }
+    if (databaseType === 'live') {
+      const lockMsg = await lockedAccountError(String(b.accountId).trim());
+      if (lockMsg) { await reevaluateAccountLock(String(b.accountId).trim()); return res.status(403).json({ success: false, locked: true, error: lockMsg }); }
     }
 
     const beforeFiles = (req.files && req.files.beforeChart) || [];
@@ -424,6 +487,7 @@ app.post('/api/trades/add', handleUpload, ensureDb, async (req, res) => {
     // Read it back so we only report success when the document is really stored in the database
     const stored = await Trade.findById(trade._id).lean();
     if (!stored) throw new Error('The trade was not found in the database after saving.');
+    if (databaseType === 'live' && stored.accountId) await reevaluateAccountLock(stored.accountId);
     const total = await Trade.countDocuments({ databaseType });
     console.log(`💾 Trade ${trade._id} saved -> ${mongoose.connection.name}.${Trade.collection.name} (${databaseType} trades: ${total})`);
 
@@ -494,7 +558,9 @@ app.patch('/api/trades/:id', handleUpload, ensureDb, async (req, res) => {
     if (newIds.length) push.screenshotPublicIds = { $each: newIds };
     if (Object.keys(push).length) ops.$push = push;
 
+    if (update.accountId) { const existingTrade = await Trade.findById(id).select('accountId databaseType').lean(); if (existingTrade && existingTrade.databaseType === 'live' && existingTrade.accountId !== update.accountId) { const lockMsg = await lockedAccountError(update.accountId); if (lockMsg) return res.status(403).json({ success: false, locked: true, error: lockMsg }); } }
     const trade = await Trade.findByIdAndUpdate(id, ops, { new: true, runValidators: true }).lean();
+    if (trade && trade.databaseType === 'live' && trade.accountId) await reevaluateAccountLock(trade.accountId);
     if (!trade) return res.status(404).json({ success: false, error: 'Trade not found.' });
 
     res.json({ success: true, data: trade });
@@ -546,6 +612,7 @@ app.post('/api/trades/import-mt5', ensureDb, async (req, res) => {
     if (!isValidId(accountId)) return res.status(400).json({ success: false, error: 'Choose the account this report belongs to.' });
     const account = await Account.findById(accountId).lean();
     if (!account) return res.status(404).json({ success: false, error: 'Account not found.' });
+    { const lockMsg = await lockedAccountError(accountId); if (lockMsg) return res.status(403).json({ success: false, locked: true, error: lockMsg }); }
     const items = Array.isArray(b.items) ? b.items.slice(0, 500) : [];
     const out = { success: true, created: 0, updated: 0, skipped: 0, errors: [] };
     for (const it of items) {
@@ -578,6 +645,7 @@ app.post('/api/trades/import-mt5', ensureDb, async (req, res) => {
       }
     }
     if (b.mt5Login && !account.mt5Login) await Account.updateOne({ _id: accountId }, { $set: { mt5Login: String(b.mt5Login).slice(0, 40) } });
+    await reevaluateAccountLock(accountId);
     console.log(`MT5 import -> account ${accountId}: ${out.created} added, ${out.updated} updated, ${out.skipped} skipped, ${out.errors.length} errors`);
     res.json(out);
   } catch (error) {
@@ -589,9 +657,65 @@ app.post('/api/trades/import-mt5', ensureDb, async (req, res) => {
 // ---------------------------------------------------------------------------
 // Account routes
 // ---------------------------------------------------------------------------
+
+// ---- Account lock rules (mirrors computeAccount() in App.jsx) ----
+// Funded account: FAILED when max drawdown or daily loss limit is reached.
+// Live account:   WASH when the net balance reaches zero (all deposited money lost) or its own max drawdown is reached.
+// A locked account accepts no new trades. A live account re-opens only when a new deposit brings it out of the failed state.
+const isLiveAccountDoc = (a) => !!a && a.type === 'Live';
+const isFailedStatus = (st) => ['breached', 'failed', 'wash'].includes(String(st || '').toLowerCase());
+const failStatusFor = (a) => (isLiveAccountDoc(a) ? 'Wash' : 'Failed');
+const tradePnl = (t) => { const p = Number(t.profitAmount) || 0, l = Number(t.lossAmount) || 0; return p > 0 ? p : l > 0 ? -Math.abs(l) : 0; };
+const sumAmounts = (list) => (Array.isArray(list) ? list : []).reduce((n, x) => n + (Number(x && x.amount) || 0), 0);
+const evaluateAccount = (acc, trades) => {
+  const live = isLiveAccountDoc(acc);
+  const k = live && acc.isCent ? 0.01 : 1;
+  const B0 = ((Number(acc.startBalance) || 0) + (live ? sumAmounts(acc.deposits) : 0)) * k;
+  const withdrawn = sumAmounts(acc.payouts) * k;
+  const sorted = [...trades].sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')) || String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+  let bal = B0, peak = B0; const byDay = {};
+  sorted.forEach((t) => { const p = tradePnl(t) * k; bal += p; peak = Math.max(peak, bal); const d = String(t.date || '').slice(0, 10); byDay[d] = (byDay[d] || 0) + p; });
+  const dd = B0 * (Number(acc.maxDDPct) || 0) / 100;
+  const floor = acc.ddType === 'trailing' ? peak - dd : acc.ddType === 'locked' ? Math.min(B0, peak - dd) : B0 - dd;
+  const ddBreached = dd > 0 && bal <= floor + 1e-9;
+  const dailyLimit = B0 * (Number(acc.dailyLossPct) || 0) / 100;
+  // The daily limit is only checked for the last two days (older days are history and never lock an account retroactively).
+  const recent = new Date(Date.now() - 2 * 86400000).toISOString().slice(0, 10);
+  const worstDay = Math.min(0, ...Object.entries(byDay).filter(([d]) => d >= recent).map(([, v]) => v));
+  const dailyBreached = !live && dailyLimit > 0 && -worstDay >= dailyLimit - 1e-9;
+  const netBalance = bal - withdrawn;
+  const wiped = live && B0 > 0 && netBalance <= 0.005;
+  const failed = ddBreached || dailyBreached || wiped;
+  const reason = wiped ? 'Balance reached zero — all deposited money was lost.' : ddBreached ? 'Max drawdown limit reached.' : dailyBreached ? 'Daily loss limit reached.' : '';
+  return { failed, reason, netBalance, balance: bal };
+};
+const loadAccountTrades = (accountId) => Trade.find({ databaseType: 'live', accountId: String(accountId) }).select('date createdAt profitAmount lossAmount').lean();
+// After any change to an account's trades: lock the account if it has now failed.
+const reevaluateAccountLock = async (accountId) => {
+  try {
+    if (!isValidId(accountId)) return null;
+    const acc = await Account.findById(accountId).lean();
+    if (!acc || isFailedStatus(acc.status) || String(acc.status || 'Active').toLowerCase() !== 'active') return acc;
+    const ev = evaluateAccount(acc, await loadAccountTrades(accountId));
+    if (!ev.failed) return acc;
+    return await Account.findByIdAndUpdate(accountId, { $set: { status: failStatusFor(acc), lockedReason: ev.reason, lockedAt: new Date() } }, { new: true }).lean();
+  } catch (e) { console.error('Account lock check failed:', e.message); return null; }
+};
+const lockedAccountError = async (accountId) => {
+  if (!isValidId(accountId)) return '';
+  const acc = await Account.findById(accountId).lean();
+  if (!acc) return '';
+  if (isFailedStatus(acc.status)) return isLiveAccountDoc(acc)
+    ? `Account "${acc.name}" is WASH (locked). Make a new deposit to re-open it before adding trades.`
+    : `Account "${acc.name}" has FAILED (locked). No more trades can be added.`;
+  const ev = evaluateAccount(acc, await loadAccountTrades(accountId));
+  return ev.failed ? `Account "${acc.name}" has reached its limit (${ev.reason}) and is being locked.` : '';
+};
+
 app.get('/api/accounts', ensureDb, async (req, res) => {
   try {
-    res.json(await Account.find().sort({ createdAt: 1 }).lean());
+    const list = await Account.find().sort({ createdAt: 1 }).lean();
+    res.json(list.map((a) => (String(a.status || '').toLowerCase() === 'breached' ? { ...a, status: failStatusFor(a) } : a)));
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
   }
@@ -609,9 +733,25 @@ app.post('/api/accounts', ensureDb, async (req, res) => {
 app.patch('/api/accounts/:id', ensureDb, async (req, res) => {
   try {
     if (!isValidId(req.params.id)) return res.status(400).json({ success: false, error: 'Invalid account id.' });
-    const account = await Account.findByIdAndUpdate(req.params.id, { $set: pickAccount(req.body) }, { new: true, runValidators: true }).lean();
+    const before = await Account.findById(req.params.id).lean();
+    if (!before) return res.status(404).json({ success: false, error: 'Account not found.' });
+    const update = pickAccount(req.body);
+    const wasFailed = isFailedStatus(before.status);
+    if (wasFailed && isLiveAccountDoc(before)) {
+      // A WASH live account re-opens only through a new deposit that lifts it out of the failed state.
+      const merged = { ...before, ...update };
+      const deposited = sumAmounts(update.deposits || before.deposits) - sumAmounts(before.deposits);
+      const ev = evaluateAccount({ ...merged, status: 'Active' }, await loadAccountTrades(req.params.id));
+      if (deposited > 0 && !ev.failed) { update.status = 'Active'; update.lockedReason = ''; update.lockedAt = null; }
+      else { update.status = failStatusFor(before); if (deposited > 0) update.lockedReason = ev.reason + ' Deposit more to re-open.'; }
+      if (update.type && update.type !== 'Live') update.type = 'Live';
+    } else if (isFailedStatus(update.status) && update.status !== failStatusFor({ ...before, ...update })) {
+      update.status = failStatusFor({ ...before, ...update });
+    }
+    const account = await Account.findByIdAndUpdate(req.params.id, { $set: update }, { new: true, runValidators: true }).lean();
     if (!account) return res.status(404).json({ success: false, error: 'Account not found.' });
-    res.json({ success: true, data: account });
+    if (String(account.status || 'Active').toLowerCase() === 'active') await reevaluateAccountLock(req.params.id);
+    res.json({ success: true, data: await Account.findById(req.params.id).lean() });
   } catch (error) {
     res.status(error.name === 'ValidationError' ? 400 : 500).json({ success: false, error: error.message });
   }
@@ -631,6 +771,327 @@ app.delete('/api/accounts/:id', ensureDb, async (req, res) => {
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
   }
+});
+
+
+// ---------------------------------------------------------------------------
+// ICT Silver Bullet backtesting API. Uses the existing MongoDB connection and
+// Trade collection; databaseType='backtest' keeps these records separate from live trades.
+// ---------------------------------------------------------------------------
+const DEFAULT_BACKTEST_VERSIONS = [
+  { code: 'V1_BASELINE', name: 'V1 — Baseline ICT Silver Bullet + SMT', testName: 'Baseline control', description: 'Control strategy. All other versions change one variable at a time.', rules: 'Displacement body ≥60% range; close in directional outer 25%; 5M sweep + SMT; 1M body-close MSS; first valid 1M FVG; near-edge entry; SL 1 pip beyond sweep; TP opposing liquidity; no CISD/CRT/OTE filter.', requiredChecklist: ['liquiditySweep', 'smtConfirmation', 'fiveMConfirmation', 'displacement', 'mssConfirmation', 'fvgFormation', 'fvgEntryLocation'] },
+  { code: 'V2_DISP_50', name: 'V2 — Displacement 50%', testName: 'Displacement 50%', description: 'Tests a lower displacement-body threshold against V1.', rules: 'Same as V1; change only displacement body threshold to ≥50% of candle range. Keep close-location rule unchanged.', requiredChecklist: ['liquiditySweep', 'smtConfirmation', 'fiveMConfirmation', 'displacement', 'mssConfirmation', 'fvgFormation', 'fvgEntryLocation'] },
+  { code: 'V3_DISP_70', name: 'V3 — Displacement 70%', testName: 'Displacement 70%', description: 'Tests a higher displacement-body threshold against V1.', rules: 'Same as V1; change only displacement body threshold to ≥70% of candle range. Keep close-location rule unchanged.', requiredChecklist: ['liquiditySweep', 'smtConfirmation', 'fiveMConfirmation', 'displacement', 'mssConfirmation', 'fvgFormation', 'fvgEntryLocation'] },
+  { code: 'V4_SL_2PIP', name: 'V4 — Stop Loss +2 Pips', testName: 'SL buffer 2 pips', description: 'Tests a wider structural stop-loss buffer.', rules: 'Same as V1; change only structural SL buffer from 1 pip to 2 pips.', requiredChecklist: ['liquiditySweep', 'smtConfirmation', 'fiveMConfirmation', 'displacement', 'mssConfirmation', 'fvgFormation', 'fvgEntryLocation'] },
+  { code: 'V5_SL_SPREAD', name: 'V5 — Spread-Adjusted Stop Loss', testName: 'Spread-adjusted SL', description: 'Tests a pre-defined spread-adjusted stop-loss buffer.', rules: 'Same as V1; replace fixed 1-pip buffer with a pre-defined spread-adjusted buffer. Write exact formula in Notes before testing.', requiredChecklist: ['liquiditySweep', 'smtConfirmation', 'fiveMConfirmation', 'displacement', 'mssConfirmation', 'fvgFormation', 'fvgEntryLocation'] },
+  { code: 'V6_CISD_FILTER', name: 'V6 — CISD Confirmation Filter', testName: 'CISD confirmation', description: 'Adds a frozen CISD confirmation requirement.', rules: 'Same as V1; require a clearly pre-defined CISD confirmation after sweep and before 1M MSS/FVG. Freeze the exact CISD definition before data collection.', requiredChecklist: ['liquiditySweep', 'smtConfirmation', 'fiveMConfirmation', 'displacement', 'mssConfirmation', 'fvgFormation', 'fvgEntryLocation', 'cisdConfirmation'] },
+  { code: 'V7_CRT_RANGE', name: 'V7 — CRT Range Filter', testName: 'CRT range reference', description: 'Uses a pre-marked CRT range as the liquidity reference.', rules: 'Same as V1; use a pre-marked CRT candle/range high-low as the liquidity reference instead of the baseline liquidity reference. Do not change other rules.', requiredChecklist: ['liquiditySweep', 'smtConfirmation', 'fiveMConfirmation', 'displacement', 'mssConfirmation', 'fvgFormation', 'fvgEntryLocation', 'crtConfirmation'] },
+  { code: 'V8_OTE_CONFLUENCE', name: 'V8 — OTE Confluence', testName: 'OTE + FVG confluence', description: 'Requires FVG and OTE overlap.', rules: 'Same as V1; require the entry FVG to overlap the pre-defined 62–79% OTE zone. Do not change other rules.', requiredChecklist: ['liquiditySweep', 'smtConfirmation', 'fiveMConfirmation', 'displacement', 'mssConfirmation', 'fvgFormation', 'fvgEntryLocation', 'oteConfirmation'] }
+];
+
+const isValidDateKey = (value) => { const key = String(value || ''); if (!/^\d{4}-\d{2}-\d{2}$/.test(key)) return false; const d = new Date(`${key}T00:00:00Z`); return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === key; };
+const backtestTradePayload = (b = {}) => {
+  const pair = String(b.pair || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 20);
+  const direction = String(b.direction || '').toUpperCase();
+  const num = (v) => (v === '' || v === null || v === undefined || !Number.isFinite(Number(v))) ? null : Number(v);
+  const signalStatus = ['executed','skipped','expired','unfilled','invalid'].includes(String(b.signalStatus || '').toLowerCase()) ? String(b.signalStatus).toLowerCase() : 'executed';
+  const entryPrice = num(b.entryPrice), slPrice = num(b.slPrice), tpPrice = num(b.tpPrice), exitPrice = num(b.exitPrice);
+  const correctSide = direction === 'BUY' ? slPrice < entryPrice && tpPrice > entryPrice : direction === 'SELL' ? slPrice > entryPrice && tpPrice < entryPrice : false;
+  const riskDistance = entryPrice !== null && slPrice !== null ? Math.abs(entryPrice - slPrice) : 0;
+  const plannedR = correctSide && riskDistance > 0 ? Math.abs(tpPrice - entryPrice) / riskDistance : null;
+  const realizedR = signalStatus === 'executed' && correctSide && exitPrice !== null && riskDistance > 0
+    ? (direction === 'BUY' ? exitPrice - entryPrice : entryPrice - exitPrice) / riskDistance : null;
+  const netR = realizedR;
+  const outcome = signalStatus !== 'executed' ? 'Not executed' : realizedR === null ? 'Pending exit' : realizedR > 0.0000001 ? 'Win' : realizedR < -0.0000001 ? 'Loss' : 'Breakeven';
+  return {
+    databaseType: 'backtest', accountId: '', date: String(b.date || '').slice(0, 10), pair, direction,
+    pairDirection: `${pair} - ${direction}`, session: String(b.session || '').slice(0, 40),
+    entryTimeNY: String(b.entryTimeNY || '').slice(0, 10), dayType: String(b.dayType || '').slice(0, 40),
+    htfBias: String(b.htfBias || '').slice(0, 30), liquidityRef: String(b.liquidityRef || '').slice(0, 60),
+    strategyVersionId: String(b.strategyVersionId || ''), strategyVersionCode: String(b.strategyVersionCode || '').slice(0, 40), strategyVersionNameSnapshot: String(b.strategyVersionNameSnapshot || '').slice(0, 100), strategyRulesSnapshot: String(b.strategyRulesSnapshot || '').slice(0, 5000), strategyRequiredChecklistSnapshot: Array.isArray(b.strategyRequiredChecklistSnapshot) ? b.strategyRequiredChecklistSnapshot.map(String).slice(0, 30) : [],
+    entryTimeframe: String(b.entryTimeframe || 'M1').slice(0, 10), entryType: String(b.entryType || '').slice(0, 20), higherTimeframe: String(b.higherTimeframe || 'H4').slice(0, 10), confirmationTimeframe: String(b.confirmationTimeframe || 'M5 / M15').slice(0, 20),
+    ictChecklist: (() => { const keys = ['liquiditySweep','bslSsl','eqhEql','smtConfirmation','displacement','fiveMConfirmation','mssConfirmation','cisdConfirmation','fvgFormation','fvgEntryLocation','crtConfirmation','oteConfirmation']; const src = b.ictChecklist && typeof b.ictChecklist === 'object' ? b.ictChecklist : {}; return Object.fromEntries(keys.map(k => [k, src[k] === true ? true : src[k] === false ? false : null])); })(),
+    entryPrice, slPrice, tpPrice, exitPrice,
+    accountBalance: null, lotSizeRisk: null, riskPct: num(b.riskPct) ?? 0.5, plannedR, actualR: realizedR, netR, outcome, profitAmount: null, lossAmount: null,
+    fvgEntryLocation: String(b.fvgEntryLocation || '').slice(0, 80),
+    spreadPips: null, commission: null, slippagePips: null,
+    fvgType: String(b.fvgType || '').slice(0, 30), fvgFresh: String(b.fvgFresh || '').slice(0, 20),
+    setupGrade: String(b.setupGrade || '').slice(0, 10), tradeReasoning: String(b.tradeReasoning || '').slice(0, 3000),
+    lessonsLearned: String(b.lessonsLearned || '').slice(0, 3000), note: String(b.note || '').slice(0, 5000),
+    mistakes: Array.isArray(b.mistakes) ? b.mistakes.map(x => String(x).slice(0, 100)).slice(0, 20) : [],
+    screenshotUrl: /^https?:\/\//i.test(String(b.screenshotUrl || '').trim()) ? String(b.screenshotUrl).trim().slice(0, 2000) : '',
+    sampleType: b.sampleType === 'out_of_sample' ? 'out_of_sample' : 'development', signalStatus,
+    setupValid: b.setupValid !== false, riskGroupId: String(b.riskGroupId || '').slice(0, 80)
+  };
+};
+
+const makeImportFingerprint = (t) => crypto.createHash('sha256').update([
+  t.strategyVersionId, t.date, t.entryTimeNY, t.pair, t.direction, t.entryPrice, t.slPrice, t.tpPrice, t.exitPrice, t.signalStatus
+].join('|')).digest('hex');
+
+
+// ---- Sequential version gating: V2 can only be used after V1 is marked "completed", V3 after V2, ... ----
+const versionOrder = (code) => { const m = /^V(\d+)/i.exec(String(code || '')); return m ? Number(m[1]) : null; };
+// Returns Map(versionId -> { locked, blockedBy }) ; only V<number> codes take part in the chain (custom codes are never locked).
+const computeVersionLocks = (versions) => {
+  const chain = versions.filter(v => versionOrder(v.code) !== null && v.status === 'active');
+  const out = new Map();
+  versions.forEach(v => {
+    const n = versionOrder(v.code);
+    if (n === null) { out.set(String(v._id), { locked: false, blockedBy: '' }); return; }
+    const blockers = chain.filter(u => versionOrder(u.code) < n).sort((a, b) => versionOrder(a.code) - versionOrder(b.code));
+    out.set(String(v._id), { locked: blockers.length > 0, blockedBy: blockers.length ? blockers[0].code : '' });
+  });
+  return out;
+};
+const versionLockMessage = (version, blockedBy) => `${version.code} is locked. Finish ${blockedBy} first (open Strategy Versions and press "Mark as completed" on ${blockedBy}).`;
+// Cloudinary helpers for before/after screenshots of backtest trades
+const cloudinaryIdFromUrl = (url) => { const m = /\/upload\/(?:[^/]+\/)*?(?:v\d+\/)?(mintpip\/[^.]+)\.[a-z0-9]+$/i.exec(String(url || '')); return m ? m[1] : ''; };
+const readTradeBody = (req) => {
+  const b = req.body || {};
+  if (typeof b.data === 'string') { try { const parsed = JSON.parse(b.data); if (parsed && typeof parsed === 'object') return parsed; } catch (e) { /* fall through */ } }
+  return b;
+};
+const uploadBacktestImages = async (req) => {
+  const before = (req.files && req.files.beforeChart) || [], after = (req.files && req.files.afterChart) || [];
+  const [b, a] = await Promise.all([
+    Promise.all(before.map(f => uploadToCloudinary(f, 'mintpip/backtest/before'))),
+    Promise.all(after.map(f => uploadToCloudinary(f, 'mintpip/backtest/after')))
+  ]);
+  return { before: b, after: a };
+};
+
+app.get('/api/backtest/settings', ensureDb, async (req, res) => {
+  try {
+    const settings = await BacktestSettings.findOneAndUpdate({ key: 'main' }, { $setOnInsert: { key: 'main', initialBalance: 10000 } }, { new: true, upsert: true, setDefaultsOnInsert: true }).lean();
+    res.json({ success: true, data: settings });
+  } catch (error) { res.status(500).json({ success: false, error: error.message }); }
+});
+app.patch('/api/backtest/settings', ensureDb, async (req, res) => {
+  try {
+    const initialBalance = Number(req.body?.initialBalance);
+    if (!Number.isFinite(initialBalance) || initialBalance <= 0 || initialBalance > 1000000000000) return res.status(400).json({ success: false, error: 'Enter a valid account balance greater than zero.' });
+    const settings = await BacktestSettings.findOneAndUpdate({ key: 'main' }, { $set: { initialBalance } }, { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }).lean();
+    res.json({ success: true, data: settings });
+  } catch (error) { res.status(500).json({ success: false, error: error.message }); }
+});
+
+app.get('/api/backtest/versions', ensureDb, async (req, res) => {
+  try {
+    await StrategyVersion.bulkWrite(DEFAULT_BACKTEST_VERSIONS.map(v => ({
+      updateOne: { filter: { code: v.code }, update: { $setOnInsert: { ...v, status: 'active', seeded: true } }, upsert: true }
+    })), { ordered: false });
+    const versions = await StrategyVersion.find().sort({ code: 1 }).lean();
+    const locks = computeVersionLocks(versions);
+    const counts = await Trade.aggregate([{ $match: { databaseType: 'backtest', strategyVersionId: { $ne: '' } } }, { $group: { _id: '$strategyVersionId', total: { $sum: 1 }, executed: { $sum: { $cond: [{ $in: ['$signalStatus', ['executed', null]] }, 1, 0] } } } }]);
+    const countMap = new Map(counts.map(c => [String(c._id), c]));
+    const data = versions.map(v => { const l = locks.get(String(v._id)) || {}; const c = countMap.get(String(v._id)) || {}; return { ...v, locked: !!l.locked, blockedBy: l.blockedBy || '', tradeCount: c.total || 0, executedCount: c.executed || 0 }; });
+    data.sort((a, b) => (versionOrder(a.code) ?? 999) - (versionOrder(b.code) ?? 999) || String(a.code).localeCompare(String(b.code)));
+    res.json({ success: true, data });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+app.post('/api/backtest/versions', ensureDb, async (req, res) => {
+  try {
+    const b = req.body || {};
+    const code = String(b.code || `CUSTOM_${Date.now()}`).trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '_').slice(0, 50);
+    if (!String(b.name || '').trim()) return res.status(400).json({ success: false, error: 'Version name is required.' });
+    const exists = await StrategyVersion.findOne({ code }).lean();
+    if (exists) return res.status(409).json({ success: false, error: 'That version code already exists.' });
+    const version = await StrategyVersion.create({ code, name: String(b.name).trim().slice(0, 100), testName: String(b.testName || '').slice(0, 100), description: String(b.description || '').slice(0, 1000), rules: String(b.rules || '').slice(0, 5000), requiredChecklist: Array.isArray(b.requiredChecklist) ? b.requiredChecklist.map(String).slice(0, 30) : [], status: ['active', 'inactive', 'archived'].includes(b.status) ? b.status : 'active' });
+    res.status(201).json({ success: true, data: version });
+  } catch (error) {
+    res.status(error.name === 'ValidationError' ? 400 : 500).json({ success: false, error: error.message });
+  }
+});
+
+app.patch('/api/backtest/versions/:id', ensureDb, async (req, res) => {
+  try {
+    if (!isValidId(req.params.id)) return res.status(400).json({ success: false, error: 'Invalid strategy version id.' });
+    const b = req.body || {}, update = {};
+    ['name', 'testName', 'description', 'rules'].forEach(k => { if (b[k] !== undefined) update[k] = String(b[k]).slice(0, k === 'rules' ? 5000 : k === 'description' ? 1000 : 100); });
+    if (Array.isArray(b.requiredChecklist)) update.requiredChecklist = b.requiredChecklist.map(String).slice(0, 30);
+    if (['active', 'inactive', 'archived', 'completed'].includes(b.status)) {
+      const current = await StrategyVersion.findById(req.params.id).lean();
+      if (!current) return res.status(404).json({ success: false, error: 'Strategy version not found.' });
+      const all = await StrategyVersion.find().lean();
+      if (b.status === 'completed' && current.status !== 'completed') {
+        const lock = computeVersionLocks(all).get(String(current._id)) || {};
+        if (lock.locked) return res.status(400).json({ success: false, error: versionLockMessage(current, lock.blockedBy) });
+        const executed = await Trade.countDocuments({ databaseType: 'backtest', strategyVersionId: String(current._id), $or: [{ signalStatus: 'executed' }, { signalStatus: null }, { signalStatus: { $exists: false } }] });
+        if (executed < 1) return res.status(400).json({ success: false, error: `Add at least one executed trade to ${current.code} before marking it as completed.` });
+        update.completedAt = new Date();
+      }
+      if (current.status === 'completed' && b.status !== 'completed') {
+        const n = versionOrder(current.code);
+        const laterDone = n === null ? null : all.find(v => v.status === 'completed' && versionOrder(v.code) !== null && versionOrder(v.code) > n);
+        if (laterDone) return res.status(400).json({ success: false, error: `${current.code} cannot be reopened because ${laterDone.code} is already completed.` });
+        update.completedAt = null;
+      }
+      update.status = b.status;
+    }
+    const version = await StrategyVersion.findByIdAndUpdate(req.params.id, { $set: update }, { new: true, runValidators: true }).lean();
+    if (!version) return res.status(404).json({ success: false, error: 'Strategy version not found.' });
+    res.json({ success: true, data: version });
+  } catch (error) { res.status(error.name === 'ValidationError' ? 400 : 500).json({ success: false, error: error.message }); }
+});
+
+app.post('/api/backtest/versions/:id/duplicate', ensureDb, async (req, res) => {
+  try {
+    if (!isValidId(req.params.id)) return res.status(400).json({ success: false, error: 'Invalid strategy version id.' });
+    const source = await StrategyVersion.findById(req.params.id).lean();
+    if (!source) return res.status(404).json({ success: false, error: 'Strategy version not found.' });
+    const code = `COPY_${Date.now()}`;
+    const copy = await StrategyVersion.create({ code, name: `${source.name} (Copy)`, testName: `${source.testName} copy`, description: source.description, rules: source.rules, requiredChecklist: source.requiredChecklist || [], status: 'inactive', seeded: false });
+    res.status(201).json({ success: true, data: copy });
+  } catch (error) { res.status(500).json({ success: false, error: error.message }); }
+});
+
+app.get('/api/backtest/trades', ensureDb, async (req, res) => {
+  try {
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(500, Math.max(1, parseInt(req.query.limit, 10) || 250));
+    const q = { databaseType: 'backtest' };
+    if (req.query.versionId) q.strategyVersionId = String(req.query.versionId);
+    if (req.query.pair) q.pair = String(req.query.pair).toUpperCase();
+    if (req.query.session) q.session = String(req.query.session);
+    if (req.query.direction) q.direction = String(req.query.direction).toUpperCase();
+    if (req.query.result) q.outcome = String(req.query.result);
+    if (req.query.sampleType) q.sampleType = String(req.query.sampleType);
+    if (req.query.from || req.query.to) q.date = { ...(req.query.from ? { $gte: String(req.query.from).slice(0, 10) } : {}), ...(req.query.to ? { $lte: String(req.query.to).slice(0, 10) } : {}) };
+    if (req.query.search) {
+      const term = String(req.query.search).slice(0, 80).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      q.$or = [{ pairDirection: { $regex: term, $options: 'i' } }, { strategyVersionCode: { $regex: term, $options: 'i' } }, { note: { $regex: term, $options: 'i' } }, { _id: isValidId(term) ? term : null }];
+    }
+    const [total, data] = await Promise.all([
+      Trade.countDocuments(q),
+      Trade.find(q).sort({ date: -1, entryTimeNY: -1, createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean()
+    ]);
+    res.json({ success: true, data, total, page, limit, pages: Math.ceil(total / limit) });
+  } catch (error) { res.status(500).json({ success: false, error: error.message }); }
+});
+
+app.post('/api/backtest/trades', handleUpload, ensureDb, async (req, res) => {
+  try {
+    const body = readTradeBody(req);
+    const payload = backtestTradePayload(body);
+    if (!isValidDateKey(payload.date)) return res.status(400).json({ success: false, error: 'A valid trade date is required.' });
+    if (!payload.pair) return res.status(400).json({ success: false, error: 'Currency pair is required.' });
+    if (!['BUY', 'SELL'].includes(payload.direction)) return res.status(400).json({ success: false, error: 'Choose Buy or Sell direction.' });
+    if (!['London', 'New York AM'].includes(payload.session)) return res.status(400).json({ success: false, error: 'Choose London or New York AM session.' });
+    if (!payload.strategyVersionId || !isValidId(payload.strategyVersionId)) return res.status(400).json({ success: false, error: 'Choose a strategy version.' });
+    if (payload.signalStatus === 'executed' && (payload.entryPrice === null || payload.slPrice === null || payload.tpPrice === null || payload.exitPrice === null || payload.plannedR === null || !(payload.riskPct > 0))) return res.status(400).json({ success: false, error: 'Enter valid Entry, Stop, Take-profit and Exit prices. Check the BUY/SELL price order.' });
+    const version = await StrategyVersion.findById(payload.strategyVersionId).lean();
+    if (!version) return res.status(400).json({ success: false, error: 'Selected strategy version no longer exists.' });
+    if (version.status === 'completed') return res.status(400).json({ success: false, error: `${version.code} is completed. Reopen it in Strategy Versions if you want to add more trades.` });
+    if (version.status !== 'active') return res.status(400).json({ success: false, error: 'Only active strategy versions can receive new trades. Archived/inactive versions remain available for historical imports and edits.' });
+    const lock = computeVersionLocks(await StrategyVersion.find().lean()).get(String(version._id)) || {};
+    if (lock.locked) return res.status(403).json({ success: false, error: versionLockMessage(version, lock.blockedBy) });
+    payload.strategyVersionCode = version.code;
+    payload.strategyVersionNameSnapshot = version.name; payload.strategyRulesSnapshot = version.rules || ''; payload.strategyRequiredChecklistSnapshot = version.requiredChecklist || [];
+    payload.importFingerprint = makeImportFingerprint(payload);
+    const dup = await Trade.findOne({ databaseType: 'backtest', importFingerprint: payload.importFingerprint }).lean();
+    if (dup) return res.status(409).json({ success: false, error: 'A matching backtest trade already exists.', duplicateId: String(dup._id) });
+    let up = { before: [], after: [] };
+    try { up = await uploadBacktestImages(req); } catch (uploadErr) { return res.status(502).json({ success: false, error: `Cloudinary upload failed: ${uploadErr.message}` }); }
+    payload.beforeCharts = [...up.before.map(r => r.secure_url), ...splitLinks(body.beforeCharts)];
+    payload.afterCharts = [...up.after.map(r => r.secure_url), ...splitLinks(body.afterCharts)];
+    payload.screenshotPublicIds = [...up.before, ...up.after].map(r => r.public_id);
+    if (!payload.screenshotUrl) payload.screenshotUrl = payload.beforeCharts[0] || payload.afterCharts[0] || '';
+    const saved = await Trade.create(payload);
+    res.status(201).json({ success: true, data: saved });
+  } catch (error) { res.status(error.code === 11000 ? 409 : error.name === 'ValidationError' ? 400 : 500).json({ success: false, error: error.code === 11000 ? 'A matching backtest trade already exists.' : error.message }); }
+});
+
+app.patch('/api/backtest/trades/:id', handleUpload, ensureDb, async (req, res) => {
+  try {
+    if (!isValidId(req.params.id)) return res.status(400).json({ success: false, error: 'Invalid trade id.' });
+    const existing = await Trade.findOne({ _id: req.params.id, databaseType: 'backtest' }).lean();
+    if (!existing) return res.status(404).json({ success: false, error: 'Backtest trade not found.' });
+    const body = readTradeBody(req);
+    const payload = backtestTradePayload({ ...existing, ...body });
+    if (!isValidDateKey(payload.date) || !payload.pair || !['BUY','SELL'].includes(payload.direction) || !['London','New York AM'].includes(payload.session)) return res.status(400).json({ success: false, error: 'Valid date, pair, direction and session are required.' });
+    if (!payload.strategyVersionId || !isValidId(payload.strategyVersionId)) return res.status(400).json({ success: false, error: 'Choose a strategy version.' });
+    if (payload.signalStatus === 'executed' && (payload.entryPrice === null || payload.slPrice === null || payload.tpPrice === null || payload.exitPrice === null || payload.plannedR === null || !(payload.riskPct > 0))) return res.status(400).json({ success: false, error: 'Enter valid Entry, Stop, Take-profit and Exit prices. Check the BUY/SELL price order.' });
+    const version = await StrategyVersion.findById(payload.strategyVersionId).lean();
+    if (!version) return res.status(400).json({ success: false, error: 'Selected strategy version no longer exists.' });
+    payload.strategyVersionCode = version.code;
+    if (String(existing.strategyVersionId || '') !== String(payload.strategyVersionId)) {
+      if (version.status !== 'active') return res.status(400).json({ success: false, error: `${version.code} is not open for new trades.` });
+      const lock = computeVersionLocks(await StrategyVersion.find().lean()).get(String(version._id)) || {};
+      if (lock.locked) return res.status(403).json({ success: false, error: versionLockMessage(version, lock.blockedBy) });
+    }
+    if (String(existing.strategyVersionId || '') !== String(payload.strategyVersionId) || !existing.strategyRulesSnapshot) {
+      payload.strategyVersionNameSnapshot = version.name; payload.strategyRulesSnapshot = version.rules || ''; payload.strategyRequiredChecklistSnapshot = version.requiredChecklist || [];
+    } else {
+      payload.strategyVersionNameSnapshot = existing.strategyVersionNameSnapshot || version.name;
+      payload.strategyRulesSnapshot = existing.strategyRulesSnapshot;
+      payload.strategyRequiredChecklistSnapshot = existing.strategyRequiredChecklistSnapshot || version.requiredChecklist || [];
+    }
+    payload.importFingerprint = makeImportFingerprint(payload);
+    const dup = await Trade.findOne({ databaseType: 'backtest', importFingerprint: payload.importFingerprint, _id: { $ne: req.params.id } }).lean();
+    if (dup) return res.status(409).json({ success: false, error: 'Another matching backtest trade already exists.' });
+    // Screenshots: remove the ones the user deleted, then add newly uploaded ones
+    const removeUrls = Array.isArray(body.removeImages) ? body.removeImages.map(String) : [];
+    if (removeUrls.length) {
+      const removeIds = removeUrls.map(cloudinaryIdFromUrl).filter(Boolean);
+      await Trade.updateOne({ _id: req.params.id }, { $pull: { beforeCharts: { $in: removeUrls }, afterCharts: { $in: removeUrls }, screenshotPublicIds: { $in: removeIds } } });
+      await Promise.all(removeIds.map(pid => cloudinary.uploader.destroy(pid).catch(() => null)));
+    }
+    let up = { before: [], after: [] };
+    try { up = await uploadBacktestImages(req); } catch (uploadErr) { return res.status(502).json({ success: false, error: `Cloudinary upload failed: ${uploadErr.message}` }); }
+    const push = {};
+    if (up.before.length) push.beforeCharts = { $each: up.before.map(r => r.secure_url) };
+    if (up.after.length) push.afterCharts = { $each: up.after.map(r => r.secure_url) };
+    if (up.before.length || up.after.length) push.screenshotPublicIds = { $each: [...up.before, ...up.after].map(r => r.public_id) };
+    const upd = { $set: payload };
+    if (Object.keys(push).length) upd.$push = push;
+    let saved = await Trade.findByIdAndUpdate(req.params.id, upd, { new: true, runValidators: true }).lean();
+    if (!(saved.beforeCharts || []).concat(saved.afterCharts || []).includes(saved.screenshotUrl) && !/^https?:\/\//.test(body.screenshotUrl || '')) {
+      saved = await Trade.findByIdAndUpdate(req.params.id, { $set: { screenshotUrl: (saved.beforeCharts || [])[0] || (saved.afterCharts || [])[0] || '' } }, { new: true }).lean();
+    }
+    res.json({ success: true, data: saved });
+  } catch (error) { res.status(error.code === 11000 ? 409 : error.name === 'ValidationError' ? 400 : 500).json({ success: false, error: error.code === 11000 ? 'Another matching backtest trade already exists.' : error.message }); }
+});
+
+app.delete('/api/backtest/trades/:id', ensureDb, async (req, res) => {
+  try {
+    if (!isValidId(req.params.id)) return res.status(400).json({ success: false, error: 'Invalid trade id.' });
+    const trade = await Trade.findOneAndDelete({ _id: req.params.id, databaseType: 'backtest' }).select('+screenshotPublicIds');
+    if (!trade) return res.status(404).json({ success: false, error: 'Backtest trade not found.' });
+    await Promise.all((trade.screenshotPublicIds || []).map(pid => cloudinary.uploader.destroy(pid).catch(() => null)));
+    res.json({ success: true, id: req.params.id });
+  } catch (error) { res.status(500).json({ success: false, error: error.message }); }
+});
+
+app.post('/api/backtest/trades/import', ensureDb, async (req, res) => {
+  try {
+    const rows = Array.isArray(req.body && req.body.rows) ? req.body.rows.slice(0, 500) : [];
+    if (!rows.length) return res.status(400).json({ success: false, error: 'No import rows were provided.' });
+    const versions = await StrategyVersion.find().lean();
+    const byCode = new Map(versions.map(v => [String(v.code).toUpperCase(), v]));
+    const importLocks = computeVersionLocks(versions);
+    const out = { success: true, imported: 0, duplicates: 0, errors: [] };
+    for (let i = 0; i < rows.length; i++) {
+      try {
+        const raw = rows[i] || {};
+        const version = raw.strategyVersionId ? versions.find(v => String(v._id) === String(raw.strategyVersionId)) : byCode.get(String(raw.strategyVersionCode || raw.version || '').toUpperCase());
+        if (!version) { out.errors.push(`Row ${i + 1}: strategy version is missing or unknown.`); continue; }
+        const rowLock = importLocks.get(String(version._id)) || {};
+        if (rowLock.locked) { out.errors.push(`Row ${i + 1}: ${versionLockMessage(version, rowLock.blockedBy)}`); continue; }
+        const payload = backtestTradePayload({ ...raw, strategyVersionId: String(version._id), strategyVersionCode: version.code });
+        if (!isValidDateKey(payload.date) || !payload.pair || !['BUY','SELL'].includes(payload.direction) || !['London','New York AM'].includes(payload.session) || payload.signalStatus === 'executed' && (payload.entryPrice === null || payload.slPrice === null || payload.tpPrice === null || payload.exitPrice === null || !(payload.riskPct > 0) || payload.plannedR === null)) { out.errors.push(`Row ${i + 1}: valid date, pair, direction, session, Entry, Stop, Take-profit, Exit prices and Risk % are required.`); continue; }
+        payload.strategyVersionNameSnapshot = version.name; payload.strategyRulesSnapshot = version.rules || ''; payload.strategyRequiredChecklistSnapshot = version.requiredChecklist || [];
+        payload.importFingerprint = makeImportFingerprint(payload);
+        const duplicate = await Trade.findOne({ databaseType: 'backtest', importFingerprint: payload.importFingerprint }).lean();
+        if (duplicate) { out.duplicates++; continue; }
+        await Trade.create(payload); out.imported++;
+      } catch (e) { if (e.code === 11000) out.duplicates++; else out.errors.push(`Row ${i + 1}: ${e.message}`); }
+    }
+    res.json(out);
+  } catch (error) { res.status(500).json({ success: false, error: error.message }); }
 });
 
 // ---------------------------------------------------------------------------

@@ -125,7 +125,7 @@ const MONGODB_URI = process.env.MONGODB_URI || process.env.MONGO_URI;
 // The app ALWAYS uses this database (default: mintpipDB), whatever the connection string says.
 // (A connection string without a database name makes MongoDB silently fall back to the "test" database.)
 const MONGODB_DB = process.env.MONGODB_DB || 'mintpipDB';
-const SERVER_BUILD = 'mintpipDB-v10-account-lock'; // shown in the terminal and in /api/health, so you can tell which index.js is really running
+const SERVER_BUILD = 'mintpipDB-v11-tfc-exact-pnl'; // shown in the terminal and in /api/health, so you can tell which index.js is really running
 console.log(`MintPip server build ${SERVER_BUILD} (target database: "${MONGODB_DB}")`);
 const TRADES_COLLECTION = process.env.MONGODB_TRADES_COLLECTION || 'trades';
 const ACCOUNTS_COLLECTION = process.env.MONGODB_ACCOUNTS_COLLECTION || 'accounts';
@@ -801,7 +801,7 @@ const backtestTradePayload = (b = {}) => {
   const plannedR = correctSide && riskDistance > 0 ? Math.abs(tpPrice - entryPrice) / riskDistance : null;
   const realizedR = signalStatus === 'executed' && correctSide && exitPrice !== null && riskDistance > 0
     ? (direction === 'BUY' ? exitPrice - entryPrice : entryPrice - exitPrice) / riskDistance : null;
-  const netR = realizedR;
+  const netR = num(b.netR) !== null ? num(b.netR) : realizedR;
   const outcome = signalStatus !== 'executed' ? 'Not executed' : realizedR === null ? 'Pending exit' : realizedR > 0.0000001 ? 'Win' : realizedR < -0.0000001 ? 'Loss' : 'Breakeven';
   return {
     databaseType: 'backtest', accountId: '', date: String(b.date || '').slice(0, 10), pair, direction,
@@ -812,9 +812,9 @@ const backtestTradePayload = (b = {}) => {
     entryTimeframe: String(b.entryTimeframe || 'M1').slice(0, 10), entryType: String(b.entryType || '').slice(0, 20), higherTimeframe: String(b.higherTimeframe || 'H4').slice(0, 10), confirmationTimeframe: String(b.confirmationTimeframe || 'M5 / M15').slice(0, 20),
     ictChecklist: (() => { const keys = ['liquiditySweep','bslSsl','eqhEql','smtConfirmation','displacement','fiveMConfirmation','mssConfirmation','cisdConfirmation','fvgFormation','fvgEntryLocation','crtConfirmation','oteConfirmation']; const src = b.ictChecklist && typeof b.ictChecklist === 'object' ? b.ictChecklist : {}; return Object.fromEntries(keys.map(k => [k, src[k] === true ? true : src[k] === false ? false : null])); })(),
     entryPrice, slPrice, tpPrice, exitPrice,
-    accountBalance: null, lotSizeRisk: null, riskPct: num(b.riskPct) ?? 0.5, plannedR, actualR: realizedR, netR, outcome, profitAmount: null, lossAmount: null,
+    accountBalance: num(b.accountBalance), lotSizeRisk: num(b.lotSizeRisk), riskPct: num(b.riskPct) ?? 0.5, plannedR, actualR: realizedR, netR, outcome, profitAmount: num(b.profitAmount), lossAmount: num(b.lossAmount),
     fvgEntryLocation: String(b.fvgEntryLocation || '').slice(0, 80),
-    spreadPips: null, commission: null, slippagePips: null,
+    spreadPips: num(b.spreadPips), commission: num(b.commission), swap: num(b.swap), grossProfit: num(b.grossProfit), exitReason: String(b.exitReason || '').slice(0, 40), slippagePips: num(b.slippagePips),
     fvgType: String(b.fvgType || '').slice(0, 30), fvgFresh: String(b.fvgFresh || '').slice(0, 20),
     setupGrade: String(b.setupGrade || '').slice(0, 10), tradeReasoning: String(b.tradeReasoning || '').slice(0, 3000),
     lessonsLearned: String(b.lessonsLearned || '').slice(0, 3000), note: String(b.note || '').slice(0, 5000),
